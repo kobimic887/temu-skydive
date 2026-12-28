@@ -284,6 +284,8 @@ class Panel(QWidget):
         self.brain = None
         self._drag: QPoint | None = None
         self._deadline = 0.0
+        self._news = ""  # "", offer, staging, updating, countdown, done
+        self._left = 0
         self.setWindowTitle(config.APP)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -357,7 +359,7 @@ class Panel(QWidget):
         line = QHBoxLayout(self.news)
         line.setContentsMargins(0, 0, 0, 0)
         self.news_text = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
-        self.news_go = QPushButton("Update", clicked=self._update)
+        self.news_go = QPushButton("Update", clicked=self._news_click)
         line.addWidget(self.news_text, 1)
         line.addWidget(self.news_go)
         self.news.hide()
@@ -383,6 +385,8 @@ class Panel(QWidget):
         col.addWidget(self.input)
         self._count = QTimer(self, interval=250)
         self._count.timeout.connect(self._tick)
+        self._clock = QTimer(self, interval=1000)
+        self._clock.timeout.connect(self._countdown)
 
     # --- window ---
 
@@ -569,12 +573,47 @@ class Panel(QWidget):
 
     def _offer(self, found: update.Update) -> None:
         self.found = found
-        self.news_text.setText(f"Version {found.version} is out.")
-        self.news.show()
-        self._fit()
+        if self.settings.auto_update:
+            self._news, self._left = "staging", 0
+            self.news_go.hide()
+            self.news_text.setText(f"Version {found.version} is out, updating…")
+            self.news.show()
+            self._fit()
+            self._stage()
+        else:
+            self._news = "offer"
+            self.news_go.setText("Update")
+            self.news_go.setEnabled(True)
+            self.news_go.show()
+            self.news_text.setText(f"Version {found.version} is out.")
+            self.news.show()
+            self._fit()
+
+    def _news_click(self) -> None:
+        if self._news == "countdown":
+            self._postpone()
+        else:
+            self._update()
+
+    def _stage(self) -> None:
+        """Download and swap in the files, but only while no session is on, so nothing is overwritten mid-use."""
+        if self.brain:
+            QTimer.singleShot(5000, self._stage)
+            return
+
+        def work() -> None:
+            try:
+                update.install(self.found)
+                self.bridge.s_updated.emit("")
+            except Exception as e:  # noqa: BLE001 - whatever failed, the old version is still in place
+                print(f"update failed: {type(e).__name__}: {e}", flush=True)
+                self.bridge.s_updated.emit(str(e)[:120] or type(e).__name__)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _update(self) -> None:
         self.stop()
+        self._news = "updating"
         self.news_go.setEnabled(False)
         self.news_text.setText("Updating…")
 
@@ -589,13 +628,47 @@ class Panel(QWidget):
         threading.Thread(target=work, daemon=True).start()
 
     def _updated(self, error: str) -> None:
-        if not error:
-            update.restart()
-            QApplication.quit()
+        if error:
+            # The files are untouched, so offer it again as a button instead of retrying forever.
+            self._news = "offer"
+            self.news_go.setText("Update")
+            self.news_go.setEnabled(True)
+            self.news_go.show()
+            self.news_text.setText(f"The update didn't work: {error}. Nothing was changed.")
+            self._fit()
             return
-        self.news_go.setEnabled(True)
-        self.news_text.setText(f"The update didn't work: {error}. Nothing was changed.")
+        if self._news == "staging":  # it updated itself; let them finish what they're doing first
+            self._news, self._left = "countdown", 10
+            self.news_go.setText("Later")
+            self.news_go.setEnabled(True)
+            self.news_go.show()
+            self._clock.start()
+            self._countdown()
+        else:  # they pressed Update, so go now
+            self._apply()
+
+    def _countdown(self) -> None:
+        if self.brain or self.hands.asking:  # mid-session: wait, never yank them out
+            self.news_text.setText(f"Version {self.found.version} is ready. It restarts when you're done.")
+            return
+        if self._left <= 0:
+            self._apply()
+            return
+        self.news_text.setText(f"Updating to {self.found.version} in {self._left}s…")
+        self._left -= 1
+
+    def _postpone(self) -> None:
+        """The files are already in place; the next launch finishes the install."""
+        self._clock.stop()
+        self._news = "done"
+        self.news_go.hide()
+        self.news_text.setText(f"Version {self.found.version} is ready. It finishes next time you open the app.")
         self._fit()
+
+    def _apply(self) -> None:
+        self._clock.stop()
+        update.restart()
+        QApplication.quit()
 
 
 class MemoryDialog(QDialog):
@@ -735,6 +808,12 @@ class SettingsDialog(QDialog):
         self.wake = QCheckBox("Only answer when I say the name")
         self.wake.setChecked(settings.wake)
         form.addRow("", self.wake)
+        self.auto = QCheckBox("Update automatically")
+        self.auto.setChecked(settings.auto_update)
+        form.addRow("Updates", self.auto)
+        self.startup = QCheckBox("Start with Windows")
+        self.startup.setChecked(config.autostart_on())
+        form.addRow("", self.startup)
         remembers = QPushButton("See and edit memory", clicked=lambda: MemoryDialog(skills.memory, self).exec())
         form.addRow("Memory", remembers)
         accounts = QPushButton("Gmail, Calendar and more", clicked=lambda: AppsDialog(skills.apps, bridge, self).exec())
@@ -824,6 +903,11 @@ class SettingsDialog(QDialog):
         self.s.name = config.clean_name(self.name.text())
         self.s.hotkey, self.s.mute_key = combos
         self.s.wake = self.wake.isChecked()
+        self.s.auto_update = self.auto.isChecked()
+        try:
+            config.set_autostart(self.startup.isChecked())
+        except Exception as e:  # noqa: BLE001 - subprocess/COM raise their own types
+            QMessageBox.warning(self, config.APP, f"Couldn't change the Windows startup setting: {e}")
         self.s.user = " ".join(self.user.text().split())
         self.s.city = " ".join(self.city.text().split())
         self.s.brain, self.s.voice = self.brain.currentData(), self.voice.currentText()

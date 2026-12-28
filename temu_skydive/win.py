@@ -72,7 +72,7 @@ VK = {
 }  # fmt: skip
 ALIASES = {
     "control": "ctrl", "return": "enter", "escape": "esc", "windows": "win", "super": "win", "meta": "win",
-    "cmd": "win", "del": "delete", "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup",
+    "cmd": "win", "del": "delete", "pgup": "pageup", "pgdn": "pagedown", "pgdown": "pagedown", "pgdwn": "pagedown", "page_up": "pageup",
     "page_down": "pagedown", "plus": "=", "arrowleft": "left", "arrowright": "right", "arrowup": "up",
     "arrowdown": "down", "option": "alt", "mute": "volumemute",
 }  # fmt: skip

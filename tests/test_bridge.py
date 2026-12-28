@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-from temu_skydive import apps, config, gemini, local, ui
+from temu_skydive import apps, config, gemini, local, ui, update
 from temu_skydive.screen import Frame
 
 
@@ -212,3 +212,71 @@ def test_settings_keep_the_shortcuts(panel, monkeypatch):
     d.mute_key.setKeySequence("Ctrl+Alt+K")
     d._save()
     assert (panel.settings.hotkey, panel.settings.mute_key) == ("ctrl+shift+space", "ctrl+alt+k")
+
+
+def _settle(panel, done, timeout=3.0):
+    import time as _t
+    end = _t.monotonic() + timeout
+    while _t.monotonic() < end and not done:
+        panel.app.processEvents()
+        _t.sleep(0.01)
+    panel.app.processEvents()
+
+
+def _prep(panel, monkeypatch, auto):
+    panel.settings.auto_update = auto
+    staged, restarted = [], []
+    monkeypatch.setattr(ui.update, "install", lambda found: staged.append(found.version))
+    monkeypatch.setattr(ui.update, "restart", lambda: restarted.append(True))
+    monkeypatch.setattr(ui.QApplication, "quit", staticmethod(lambda: restarted.append("quit")))
+    return staged, restarted
+
+
+FOUND = update.Update("9.9.9", "https://github.com/x/y", "ab")
+
+
+def test_auto_update_stages_then_restarts_after_a_countdown(panel, monkeypatch):
+    staged, restarted = _prep(panel, monkeypatch, auto=True)
+    panel._offer(FOUND)
+    _settle(panel, staged)
+    assert staged == ["9.9.9"] and panel._news == "countdown" and panel.news_go.text() == "Later"
+    panel._left = 0  # fast-forward the clock
+    panel._countdown()
+    assert restarted == [True, "quit"]
+
+
+def test_auto_update_waits_for_the_session_to_end(panel, monkeypatch):
+    staged, _ = _prep(panel, monkeypatch, auto=True)
+    panel.brain = object()  # a session is running
+    panel._offer(FOUND)
+    _settle(panel, staged, timeout=0.3)
+    assert staged == [] and panel._news == "staging"  # nothing written while in use
+
+
+def test_postpone_leaves_the_staged_update_for_next_launch(panel, monkeypatch):
+    staged, restarted = _prep(panel, monkeypatch, auto=True)
+    panel._offer(FOUND)
+    _settle(panel, staged)
+    panel._news_click()  # the "Later" button
+    assert panel._news == "done" and not restarted and "next time" in panel.news_text.text()
+
+
+def test_manual_update_when_auto_is_off(panel, monkeypatch):
+    staged, restarted = _prep(panel, monkeypatch, auto=False)
+    panel._offer(FOUND)
+    panel.app.processEvents()
+    assert panel._news == "offer" and panel.news_go.text() == "Update" and staged == []
+    panel._news_click()  # pressing Update
+    _settle(panel, restarted)
+    assert staged == ["9.9.9"] and restarted == [True, "quit"]
+
+
+def test_a_failed_update_offers_a_button_and_changes_nothing(panel, monkeypatch):
+    _, restarted = _prep(panel, monkeypatch, auto=True)
+    monkeypatch.setattr(ui.update, "install", lambda f: (_ for _ in ()).throw(ValueError("the download is damaged")))
+    bad = []
+    monkeypatch.setattr(ui.Panel, "_updated", ui.Panel._updated)  # keep real
+    panel._offer(FOUND)
+    _settle(panel, bad, timeout=1.0)
+    panel.app.processEvents()
+    assert panel._news == "offer" and "didn't work" in panel.news_text.text() and not restarted

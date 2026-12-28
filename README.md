@@ -12,10 +12,14 @@ and it answers out loud.
 Press **Ctrl+Alt+M** to mute or unmute the microphone, also in a game: a low beep means muted, a high one means on. Both
 shortcuts can be changed in Settings. Press **Esc twice** to stop everything. Hiding the panel leaves the parachute in the tray.
 
+Turn on **Start with Windows** in Settings to have it launch at login.
+
 ## Name and updates
 
-Change what it's called under **Assistant's name** in Settings. When a new version is out, the panel shows an **Update**
-button: click it, and the app updates and reopens by itself. Your key and settings stay.
+Change what it's called under **Assistant's name** in Settings. New versions install themselves: the app checks at startup and every few hours, swaps the files in when no session is
+running, and restarts after a 10-second countdown you can postpone with **Later** (it then finishes next time you open
+it). Your key and settings stay. Turn this off with **Update automatically** in Settings and a one-click **Update** button
+appears instead.
 
 ## Two brains
 

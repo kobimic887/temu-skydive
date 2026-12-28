@@ -77,3 +77,20 @@ def test_mute_by_asking(kit):
 
 def test_pc_status(kit):
     assert "GB free" in kit.run("pc_status", {})["result"]
+
+
+def test_autostart_toggle(monkeypatch, tmp_path):
+    from temu_skydive import config
+
+    link = tmp_path / "Temu Skydive.lnk"
+    monkeypatch.setattr(config, "STARTUP", tmp_path)
+    monkeypatch.setattr(config, "START_LINK", link)
+    ran = []
+    monkeypatch.setattr(config.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    assert not config.autostart_on()
+    config.set_autostart(True)
+    assert ran and str(link) in ran[0] and "Skydive.bat" in " ".join(ran[0])
+    link.write_text("")  # the shortcut powershell would have made
+    assert config.autostart_on()
+    config.set_autostart(False)
+    assert not link.exists()

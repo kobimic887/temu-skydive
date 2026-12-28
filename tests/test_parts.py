@@ -96,3 +96,12 @@ def test_mute_requests():
         assert voice_request(text, "Jarvis") is True, text
     for text in ("mute the video", "mute Discord", "talk to Dana for me", "what's the weather"):
         assert voice_request(text, "Jarvis") is None, text
+
+
+def test_page_keys_have_friendly_aliases():
+    from temu_skydive.win import parse_keys
+
+    for spelling in ("pgdown", "pgdn", "pagedown", "page_down"):
+        assert parse_keys(f"ctrl+{spelling}") == ["ctrl", "pagedown"]
+    for spelling in ("pgup", "pageup"):
+        assert parse_keys(spelling) == ["pageup"]
