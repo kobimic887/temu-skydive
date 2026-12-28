@@ -10,11 +10,13 @@ import time
 import webbrowser
 from typing import Protocol
 
-from . import guard, uia, win
+from . import apps, guard, skills, uia, win
 from .config import log_action
 from .screen import Frame
 
 APPROVAL_SECONDS = 30
+TAKEOVER_SECONDS = 120
+HANDS_ON = {"click", "type_text", "press_keys", "scroll", "drag", "open_app", "open_url"}
 
 
 class Stopped(Exception):
@@ -35,6 +37,7 @@ class Face(Protocol):
     def ask_done(self) -> None: ...
     def pass_through(self, on: bool) -> None: ...
     def covers(self, x: int, y: int) -> bool: ...
+    def sound(self, what: str, on: bool) -> None: ...
 
 
 def _p(kind: str, text: str, **extra) -> dict:
@@ -57,15 +60,15 @@ TOOLS = [
           count=_p("integer", "2 for a double click. Default 1")),
     _tool("type_text", "Type into whatever has keyboard focus. Click the field first. Does not press Enter.",
           ["text"], text=_p("string", "Text to type")),
-    _tool("press_keys", "Press one key or shortcut, e.g. 'enter', 'ctrl+t', 'alt+tab', 'playpause'.", ["keys"],
-          keys=_p("string", "Keys joined with +"), times=_p("integer", "Repeat count, default 1"),
+    _tool("press_keys", "Press one key or shortcut, e.g. 'enter', 'ctrl+t', 'alt+tab', 'playpause', 'volumeup'.", ["keys"],
+          keys=_p("string", "Keys joined with +"), times=_p("integer", "Repeat count, default 1. One volume press is 2%"),
           sends=_p("boolean", "True if this sends a message, submits, buys or deletes something")),
     _tool("scroll", "Scroll at a point.", ["direction", "x", "y"],
           direction=_p("string", "Where to go", enum=["up", "down", "left", "right"]),
           amount=_p("integer", "Wheel notches, 1-20. Default 5"), x=_X, y=_Y),
     _tool("drag", "Drag from one point to another.", ["x1", "y1", "x2", "y2"], x1=_X, y1=_Y, x2=_X, y2=_Y),
     _tool("open_app", "Open an installed app from the Start menu.", ["name"], name=_p("string", "App name")),
-    _tool("open_url", "Open a web page in the default browser. For a web search use a search engine URL.", ["url"],
+    _tool("open_url", "Open a web page in front of the user. Only when they ask to open or see a page, never to look something up.", ["url"],
           url=_p("string", "Full http or https address")),
     _tool("read_window", "List the buttons, links and fields of the active window with exact positions. "
           "Use when the picture is too small to read or a click missed.", []),
@@ -86,6 +89,13 @@ class Hands:
         self._answer: bool | None = None
         self._answered = threading.Event()
         self.asking = False
+        self.busy = False
+        self.skills = skills.Skills()
+        self.skills.apps.approve = self._approve_app
+        self.skills.sound = face.sound
+        self.ask_aloud = lambda question: None  # set by the running brain
+        self._wants_screen = 0.0
+        self._screen_until = 0.0
         self._target_window = 0
         self._expected_cursor = win.cursor_pos()
         self._user_moved = 0.0
@@ -117,21 +127,44 @@ class Hands:
     def reset(self) -> None:
         self.stop.clear()
         self._typed = ""
+        self._wants_screen = self._screen_until = 0.0
 
     @property
     def window(self) -> int:
         hwnd = win.foreground()
         return hwnd if hwnd and not win.is_ours(hwnd) else self._target_window
 
+    @property
+    def wants_yes(self) -> bool:
+        return time.monotonic() - self._wants_screen < 20 and self._wants_screen > 0
+
+    def heard(self, text: str, name: str = "") -> None:
+        """Every request the user speaks or types. Only their own yes lets it interrupt a full-screen app."""
+        if time.monotonic() - self._wants_screen > 45:
+            return
+        answer = guard.spoken_answer(text, name)
+        if answer:
+            self._screen_until = time.monotonic() + TAKEOVER_SECONDS
+        if answer is not None:
+            self._wants_screen = 0.0
+
     # --- called by the brain, on a worker thread ---
 
     def run(self, name: str, args: dict) -> dict:
+        if name in skills.NAMES:  # no lock, no window, no cursor
+            result = self.skills.run(name, args or {})
+            private = name in apps.NAMES and result["ok"]  # mail stays out of the log
+            log_action(name, args or {}, "ok" if private else str(result["result"])[:300])
+            return result
         with self._lock:
+            self.busy = True
             try:
                 fn = getattr(self, f"do_{name}", None) if name in {t["name"] for t in TOOLS} else None
                 if not fn:
                     raise Refused(f"There is no tool called {name}.")
                 self._check()
+                if name in HANDS_ON:
+                    self._respect_game(args or {})
                 result = {"ok": True, "result": fn(**(args or {}))}
             except Stopped:
                 result = {"ok": False, "result": "The user pressed stop. Do nothing more."}
@@ -140,6 +173,7 @@ class Hands:
             except TypeError:
                 result = {"ok": False, "result": f"NOT done: wrong arguments for {name}."}
             finally:
+                self.busy = False
                 self.face.pass_through(False)
             log_action(name, args or {}, str(result["result"])[:300])
             if not self.stop.is_set():
@@ -153,6 +187,28 @@ class Hands:
     def _sleep(self, seconds: float) -> None:
         if self.stop.wait(seconds):
             raise Stopped
+
+    def _respect_game(self, args: dict) -> None:
+        """Never pull the user out of a full-screen game or video unless they said yes to that."""
+        try:
+            if set(win.parse_keys(str(args.get("keys", "")))) <= win.MEDIA:
+                return  # volume and music keys don't take focus
+        except ValueError:
+            pass
+        if not win.fullscreen(self.window):
+            return
+        waited = time.monotonic() + 1.2  # their yes may still be on its way from the microphone
+        while self._wants_screen and time.monotonic() < waited:
+            self._sleep(0.05)
+        if time.monotonic() < self._screen_until:
+            self._screen_until = time.monotonic() + TAKEOVER_SECONDS
+            return
+        self._wants_screen = time.monotonic()
+        raise Refused(
+            "the user is in a full-screen game or video, and this would pull them out of it. Nothing was touched. "
+            "If a background lookup can answer, use that. Otherwise ask in one short sentence if you may take over "
+            "the screen, then wait for a yes."
+        )
 
     def _ready(self) -> int:
         """Wait out the user's own mouse use, then make sure input goes to their app and not our panel."""
@@ -184,6 +240,7 @@ class Hands:
         self.face.ask(title, detail, reason, APPROVAL_SECONDS)
         self.face.pass_through(False)
         self.asking = True
+        self.ask_aloud(f"{title}? Yes or no?")
         self._answered.wait(APPROVAL_SECONDS)
         self.asking = False
         self.face.ask_done()
@@ -195,6 +252,19 @@ class Hands:
             raise Refused("the user did not answer the approval request in time. Treat that as no.")
         if not yes:
             raise Refused("the user said no. Don't try another way; ask what they want.")
+
+    def _approve_app(self, title: str, detail: str, reason: str) -> None:
+        """For mail and other accounts. Touches neither the mouse nor the window, so it works during a game."""
+        with self._lock:
+            try:
+                self._check()
+                self._approve(title, detail, reason)
+            except Stopped:
+                raise apps.AppError("the user pressed stop. Do nothing more.") from None
+            except Refused as e:
+                raise apps.AppError(str(e)) from None
+            finally:
+                self.face.pass_through(False)
 
     def _go(self, x: int, y: int) -> None:
         self.face.glide(x, y, 190)
@@ -268,6 +338,11 @@ class Hands:
 
     def do_press_keys(self, keys: str, times: int = 1, sends: bool = False) -> str:
         names = win.parse_keys(keys)
+        if set(names) <= win.MEDIA:
+            for _ in range(max(1, min(int(times), 50))):
+                self._check()
+                win.press(names)
+            return f"Pressed {'+'.join(names)}."
         hwnd = self._ready()
         focus = self.reader.focused()
         process, title = win.process_of(hwnd), win.title_of(hwnd)

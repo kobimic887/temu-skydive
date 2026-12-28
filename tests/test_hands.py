@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from temu_skydive import actions, uia, win
+from temu_skydive import actions, skills, uia, win
 from temu_skydive.screen import Frame
 
 SEND = uia.Element("Send", "button", 900, 900, 980, 940)
@@ -43,13 +43,14 @@ class FakeReader:
 
 
 @pytest.fixture
-def rig(monkeypatch):
+def rig(monkeypatch, tmp_path):
+    monkeypatch.setattr(skills, "DATA_DIR", tmp_path)
     done = []
     state = {"title": "Chat | Discord", "process": "Discord.exe", "hwnd": 77}
     fake = {
         "foreground": lambda: state["hwnd"], "is_ours": lambda h: h == 1, "title_of": lambda h: state["title"],
         "process_of": lambda h: state["process"], "outranks_us": lambda h: state.get("admin", False),
-        "cursor_pos": lambda: (0, 0), "focus": lambda h: True,
+        "fullscreen": lambda h: state.get("game", False), "cursor_pos": lambda: (0, 0), "focus": lambda h: True,
         "move_to": lambda x, y: done.append(("move", x, y)), "click": lambda b, n: done.append(("click", b, n)),
         "press": lambda k: done.append(("press", tuple(k))), "type_unicode": lambda t: done.append(("type", t)),
         "wheel": lambda x, y: done.append(("wheel", x, y)), "drag": lambda *a: done.append(("drag", *a)),
@@ -181,3 +182,66 @@ def test_app_matching(rig):
     assert hands.match_app("chrome") == "Google Chrome"
     assert hands.match_app("notepd") == "Notepad"
     assert hands.match_app("photoshop") is None
+
+
+HANDS_ON = [
+    ("click", {"target": "Search", "x": 200, "y": 120}), ("type_text", {"text": "x"}), ("press_keys", {"keys": "alt+tab"}),
+    ("scroll", {"direction": "up", "x": 1, "y": 1}), ("drag", {"x1": 1, "y1": 1, "x2": 2, "y2": 2}),
+    ("open_app", {"name": "Discord"}), ("open_url", {"url": "https://example.com"}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("name,args", HANDS_ON)
+def test_a_game_is_never_interrupted_without_a_yes(rig, name, args, monkeypatch):
+    hands, _, done, state = rig
+    monkeypatch.setattr(actions.webbrowser, "open", lambda u: done.append(("open", u)))
+    monkeypatch.setattr(actions.subprocess, "Popen", lambda *a, **k: done.append(("popen",)))
+    hands._apps = {"Discord": "d"}
+    state["game"] = True
+    assert "full-screen" in hands.run(name, args)["result"]
+    hands.heard("what?")
+    assert not hands.run(name, args)["ok"]
+    assert not done
+
+
+def test_a_yes_lets_it_take_over_and_only_after_asking(rig):
+    hands, _, done, state = rig
+    state["game"] = True
+    click = ("click", {"target": "Search", "x": 200, "y": 120})
+    hands.heard("yes")  # nobody asked yet, so this means nothing
+    assert not hands.run(*click)["ok"]
+    hands.heard("no")
+    assert not hands.run(*click)["ok"]
+    hands.heard("Yes, Jarvis", "Jarvis")
+    assert hands.run(*click)["ok"] and acted(done)
+    hands.reset()
+    assert not hands.run(*click)["ok"]
+
+
+def test_volume_and_lookups_work_during_a_game(rig, monkeypatch):
+    hands, face, done, state = rig
+    state["game"] = True
+    assert hands.run("press_keys", {"keys": "volumeup", "times": 3})["ok"]
+    assert done == [("press", ("volumeup",))] * 3
+    done.clear()
+    monkeypatch.setattr(hands.skills, "weather", lambda city: f"Sunny in {city}")
+    for name in ("foreground", "focus", "move_to", "click", "press", "type_unicode"):
+        monkeypatch.setattr(win, name, lambda *a: pytest.fail("touched the desktop"))
+    assert hands.run("weather", {"city": "Haifa"}) ["result"] == "Sunny in Haifa"
+    assert not done and not face.asked
+
+
+def test_approval_is_asked_out_loud_and_answered_by_voice(rig):
+    from temu_skydive import guard
+
+    hands, _, done, _ = rig
+    said = []
+
+    def speak_then_hear(question):
+        said.append(question)
+        assert hands.asking and guard.spoken_answer(question) is None  # its own voice is never a yes
+        threading.Timer(0.02, lambda: hands.answer(guard.spoken_answer("yes, do it"))).start()
+
+    hands.ask_aloud = speak_then_hear
+    assert hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    assert said == ["Click “Send”? Yes or no?"] and acted(done)

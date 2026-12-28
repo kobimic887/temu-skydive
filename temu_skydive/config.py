@@ -23,11 +23,15 @@ VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede", "Orus", "Leda", "Zephyr"]
 @dataclass
 class Settings:
     name: str = "Skydive"  # what the assistant is called
+    user: str = ""  # what it calls the person using it
+    city: str = ""  # for "what's the weather"
+    wake: bool = False  # only answer after hearing the name
     voice: str = "Charon"
     speak: bool = True
     mic: str = ""  # device name, empty = Windows default
     speaker: str = ""
     hotkey: str = "ctrl+shift+space"
+    mute_key: str = "ctrl+alt+m"  # not ctrl+shift+m: Discord uses that. Empty = none
     brain: str = "gemini"  # or "local"
 
     @classmethod
@@ -48,23 +52,24 @@ def clean_name(name: str) -> str:
     return " ".join(name.split())[:24].strip() or Settings.name
 
 
-def get_api_key() -> str:
-    env = os.environ.get("GEMINI_API_KEY", "").strip()
+def get_api_key(service: str = "gemini") -> str:
+    env = os.environ.get(f"{service.upper()}_API_KEY", "").strip()
     if env:
         return env
     try:
-        return (keyring.get_password(APP, "gemini") or "").strip()
+        return (keyring.get_password(APP, service) or "").strip()
     except keyring.errors.KeyringError:
         return ""
 
 
-def set_api_key(key: str) -> None:
-    keyring.set_password(APP, "gemini", key.strip())
+def set_api_key(key: str, service: str = "gemini") -> None:
+    keyring.set_password(APP, service, key.strip())
 
 
 def log_action(tool: str, args: dict, outcome: str) -> None:
-    """Append one action. Typed text is logged by length only: it may be private."""
-    args = {k: (f"<{len(v)} chars>" if k == "text" else v) for k, v in args.items()}
+    """Append one action. Typed text and messages are logged by length only: they may be private."""
+    private = {"text", "body", "subject", "arguments"}
+    args = {k: (f"<{len(str(v))} chars>" if k in private else v) for k, v in args.items()}
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         with ACTION_LOG.open("a", encoding="utf-8") as f:

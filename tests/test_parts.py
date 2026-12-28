@@ -76,3 +76,23 @@ def test_a_voice_approved_action_is_not_repeated():
     assert not same_action(done, "press_keys", {"keys": "enter"})
     assert not same_action((*done[:3], time.monotonic() - 30), "click", done[1])
     assert not same_action(None, "click", done[1])
+
+
+def test_claims_without_a_tool_call_are_noticed():
+    from temu_skydive.local import empty_claim
+
+    for said in ("I'm activating work mode. Opening Discord and Chrome for you.", "I’ll open Discord.", "פותח את דיסקורד."):
+        assert empty_claim(said), said
+    for said in ("Your sister's name is Noa.", "It's 15 degrees in Haifa.", "Should I open Discord?", "The shop opens at nine."):
+        assert not empty_claim(said), said
+
+
+def test_mute_requests():
+    from temu_skydive.guard import voice_request
+
+    for text in ("Mute yourself", "Jarvis, mute.", "please be quiet", "Jarvis, shut up please", "תהיה בשקט"):
+        assert voice_request(text, "Jarvis") is False, text
+    for text in ("unmute", "Jarvis, unmute yourself", "you can talk again"):
+        assert voice_request(text, "Jarvis") is True, text
+    for text in ("mute the video", "mute Discord", "talk to Dana for me", "what's the weather"):
+        assert voice_request(text, "Jarvis") is None, text

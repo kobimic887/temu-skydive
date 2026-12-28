@@ -9,7 +9,7 @@ from google import genai
 from google.genai import errors, types
 from websockets.exceptions import ConnectionClosed
 
-from . import guard
+from . import guard, skills
 from .actions import TOOLS
 from .brain import Brain
 from .config import MODELS, get_api_key
@@ -32,23 +32,26 @@ def same_action(done: tuple | None, name: str, args: dict) -> bool:
     if name == "click":
         a, b = done[1], args
         return all(abs(float(a.get(k, 0)) - float(b.get(k, 0))) < 25 for k in ("x", "y"))
-    return str(done[1].get("keys")).lower() == str(args.get("keys")).lower()
+    same = ("keys", "to", "id", "title", "action", "arguments")  # a reworded mail to the same person is still a repeat
+    return all(str(done[1].get(k)).lower() == str(args.get(k)).lower() for k in same)
 
 
 class GeminiBrain(Brain):
+    lookup = "Use the weather tool for weather and Google Search for everything else. Use web_search and\n  read_page only if Google Search didn't answer it."
+
     def _config(self, handle: str | None) -> types.LiveConnectConfig:
         fns = [
             types.FunctionDeclaration(
                 name=t["name"], description=t["description"], parameters_json_schema=t["parameters"],
                 behavior=types.Behavior.BLOCKING,
             )
-            for t in TOOLS
+            for t in [*TOOLS, *self.hands.skills.tools()]
         ]  # fmt: skip
         voice = types.PrebuiltVoiceConfig(voice_name=self.settings.voice)
         return types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             system_instruction=self.prompt,
-            tools=[types.Tool(function_declarations=fns)],
+            tools=[types.Tool(google_search=types.GoogleSearch()), types.Tool(function_declarations=fns)],
             media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=voice)),
             input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -58,6 +61,7 @@ class GeminiBrain(Brain):
         )
 
     async def session(self) -> None:
+        self.notes: list[str] = []
         key = get_api_key()
         if not key:
             self.ui.problem("Add your free Gemini key in settings first.")
@@ -71,7 +75,7 @@ class GeminiBrain(Brain):
             try:
                 async with client.aio.live.connect(model=models[0], config=self._config(handle)) as live:
                     print(f"connected to {models[0]}", flush=True)
-                    self.ui.status("listening")
+                    self.state("listening")
                     self._handle = handle
                     await self._talk(live)
                 error: Exception = ConnectionError("closed")
@@ -94,7 +98,7 @@ class GeminiBrain(Brain):
                 return
             # A handle that fails right away is stale, so start clean.
             handle = None if drops > 1 else getattr(self, "_handle", None)
-            self.ui.status("connecting")
+            self.state("connecting")
             await asyncio.sleep(0.4 * drops)
 
     async def _talk(self, live) -> None:
@@ -102,7 +106,9 @@ class GeminiBrain(Brain):
         self._cancelled: set[str] = set()
         self._approved: tuple | None = None
         self._push = asyncio.Lock()
-        await self._see(live, force=True)
+        self._seen = time.monotonic()
+        if not self.asleep:
+            await self._see(live, force=True)
         jobs = [
             asyncio.create_task(c)
             for c in (self._hear(live), self._type(live), self._watch(live), self._work(live, calls),
@@ -128,22 +134,47 @@ class GeminiBrain(Brain):
     async def _watch(self, live) -> None:
         while True:
             await asyncio.sleep(1)
+            if self.asleep:  # nothing real is sent, just enough silence to keep the line open
+                if time.monotonic() - self._seen > 25:
+                    self._seen = time.monotonic()
+                    await live.send_realtime_input(audio=types.Blob(data=bytes(1280), mime_type="audio/pcm;rate=16000"))
+                continue
             # Resend a still screen now and then: it also keeps a muted session alive.
             await self._see(live, force=time.monotonic() - self._seen > 15)
 
     async def _hear(self, live) -> None:
         while True:
             chunk = await self.mic.get()
+            if self.just_woke:
+                self.just_woke = False
+                await self._see(live, force=True)
             await live.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
     async def _type(self, live) -> None:
         while True:
             text = await self.texts.get()
             self.audio.hush()
-            self.ui.caption("you", text, append=False)
-            self.ui.status("thinking")
-            await self._see(live)
+            if text in self.notes:
+                self.notes.remove(text)
+            else:
+                self.ui.caption("you", text, append=False)
+                self.hands.heard(text, self.settings.name)
+            self.state("thinking")
+            await self._see(live, force=self.just_woke)
+            self.just_woke = False
             await live.send_realtime_input(text=text)
+
+    def announce(self, text: str) -> None:
+        """In its own voice and the user's language."""
+        self._call(self._app_note, f"[From the app, not the user: a reminder is due now. Tell the user: {text}]")
+
+    def do_later(self, text: str) -> None:
+        self._call(self._app_note, f"[From the app: the user scheduled this for now. Do it and tell them the result: {text}]")
+
+    def _app_note(self, note: str) -> None:
+        self.wake_up(listen=False)
+        self.notes.append(note)
+        self.texts.put_nowait(note)
 
     async def _work(self, live, calls: asyncio.Queue) -> None:
         held = None
@@ -173,8 +204,9 @@ class GeminiBrain(Brain):
                         pass
                     await live.send_realtime_input(text=f"[I approved it. App result: {result['result']} Continue.]")
                 continue
-            await self._see(live, force=True)
-            self.ui.status("thinking")
+            if call.name not in skills.NAMES:
+                await self._see(live, force=True)
+            self.state("thinking")
             await live.send_tool_response(
                 function_responses=[types.FunctionResponse(id=call.id, name=call.name, response=result)]
             )
@@ -199,12 +231,14 @@ class GeminiBrain(Brain):
                     continue
                 if c.interrupted:
                     self.audio.hush()
-                    self.ui.status("listening")
+                    self.state("listening")
                 if c.input_transcription and c.input_transcription.text:
                     piece = c.input_transcription.text
                     self.ui.caption("you", piece, append=last == "you")
                     heard = heard + piece if last == "you" else piece
                     last = "you"
+                    self.hearing()
+                    self.hands.heard(heard, self.settings.name)
                     if self.hands.asking and (answer := guard.spoken_answer(heard, self.settings.name)) is not None:
                         self._by_voice = answer
                         self.hands.answer(answer)
@@ -214,9 +248,9 @@ class GeminiBrain(Brain):
                 for part in (c.model_turn.parts or []) if c.model_turn else []:
                     if part.inline_data and part.inline_data.data:
                         self.audio.play(part.inline_data.data)
-                        self.ui.status("speaking")
+                        self.state("speaking")
                 if c.turn_complete:
                     last = ""
-                    self.ui.status("listening")
+                    self.state("listening")
             if not got_any:
                 return

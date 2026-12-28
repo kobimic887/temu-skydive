@@ -29,6 +29,18 @@ TERMINALS = {
 }  # fmt: skip
 
 
+_POLITE = r"\W*(?:(?:please|can you|could you|now|ok|okay|hey|בבקשה|אתה יכול|עכשיו)\W+)*"
+_END = r"\W*(?:(?:please|now|for now|בבקשה|עכשיו)\W*)*"
+_MUTE = re.compile(_POLITE + r"(?:mute(?: yourself| your voice)?|be quiet|shut up|stop talking|תשתיק את עצמך|תהיה בשקט|שקט|תשתוק)" + _END, re.I)
+_UNMUTE = re.compile(_POLITE + r"(?:unmute(?: yourself| your voice)?|(?:you can )?(?:talk|speak)(?: again)?|תדבר(?: שוב)?|תחזור לדבר)" + _END, re.I)
+
+
+def voice_request(text: str, name: str = "") -> bool | None:
+    """'Mute yourself' -> False, 'unmute' -> True, anything else -> None."""
+    text = without_name(text, name)
+    return False if _MUTE.fullmatch(text) else True if _UNMUTE.fullmatch(text) else None
+
+
 def is_terminal(process: str, title: str) -> bool:
     if process.lower() == "explorer.exe" and title.strip().lower() in {"run", "הפעלה"}:
         return True  # the Win+R box runs commands too
@@ -86,7 +98,7 @@ def text_refusal(text: str, focus_is_password: bool) -> str | None:
     return None
 
 
-_YES = r"yes|yeah|yep|yup|sure|ok|okay|do it|go ahead|go for it|approve|approved|send it|כן|בצע|אשר|מאשר|מאשרת|יאללה|תעשה את זה|קדימה"
+_YES = r"yes|yeah|yep|yup|sure|ok|okay|do it|go ahead|go for it|approve|approved|send it|כן|בצע|אשר|מאשר|מאשרת|יאללה|תעשה את זה|קדימה|take over"
 _NO = r"no|nope|nah|stop|cancel|don't|do not|wait|abort|לא|עצור|תעצור|בטל|תבטל|די|חכה"
 YES = re.compile(rf"\W*(?:{_YES})(?:\W+(?:{_YES}|please|בבקשה))*\W*", re.I)
 NO = re.compile(rf"\W*(?:{_NO})(?!\w)", re.I)

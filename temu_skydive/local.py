@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 
-from . import guard
+from . import apps, guard, skills
 from .actions import TOOLS
 from .audio import MIC_RATE
 from .brain import Brain
@@ -24,6 +24,7 @@ from .voices import Mouth, download
 OLLAMA = "http://127.0.0.1:11434"
 BIG, SMALL = "qwen3-vl:8b-instruct", "qwen3-vl:4b-instruct"
 MAX_STEPS = 30
+ALL_TOOLS = [*skills.TOOLS, *apps.TOOLS, *TOOLS]  # what it may name; it is only offered what is connected
 SENTENCE = re.compile(r"(?<=[.!?…。])\s+|\n+")
 
 
@@ -105,7 +106,7 @@ class Ears:
         return " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.7).strip()
 
 
-_CALL = re.compile(rf"^\W*(?:tool_call\W+)?({'|'.join(t['name'] for t in TOOLS)})\b(.*)", re.S)
+_CALL = re.compile(rf"^\W*(?:tool_call\W+)?({'|'.join(t['name'] for t in ALL_TOOLS)})\b(.*)", re.S)
 
 
 def rescue_call(text: str) -> dict | None:
@@ -113,7 +114,7 @@ def rescue_call(text: str) -> dict | None:
     if m := re.search(r"\{.*\}", text, re.S):
         try:
             row = json.loads(m.group())
-            if row.get("name") in {t["name"] for t in TOOLS}:
+            if row.get("name") in {t["name"] for t in ALL_TOOLS}:
                 return {"function": {"name": row["name"], "arguments": row.get("arguments") or {}}}
         except (ValueError, AttributeError):
             pass
@@ -125,15 +126,32 @@ def rescue_call(text: str) -> dict | None:
     return {"function": {"name": m.group(1), "arguments": {k: a or b for k, a, b in pairs}}}
 
 
+CLAIM = re.compile(
+    r"\b(?:I(?:'m| am|'ve| have|'ll| will) (?:now |just )?(?:open|activat|launch|start|clos|send|sent|sett|set|add|click|typ|turn|play|paus|"
+    r"check|look)\w*|(?:opening|launching|activating|sending|starting|closing|is (?:now )?(?:open|opening|active|activated))\b)|"
+    r"(?:^|\s)(?:פותח|פתחתי|שולח|שלחתי|מפעיל|הפעלתי|סוגר|סגרתי|בודק)",
+    re.I,
+)
+NUDGE = ("[From the app: you called no tool, so nothing has happened yet. If you said you would do something, call the tools "
+         "for it now. If you can't, say so.]")  # fmt: skip
+
+
+def empty_claim(said: str) -> bool:
+    """Small models sometimes say they are doing something and then don't."""
+    return bool(CLAIM.search(said.replace("’", "'"))) and not said.rstrip().endswith("?")
+
+
 def looks_like_call(text: str) -> bool:
     """Decided on the first characters, so real speech is not held back."""
     head = text.lstrip()
-    names = [t["name"] for t in TOOLS]
+    names = [t["name"] for t in ALL_TOOLS]
     return head[:1] in ("<", "{") or any(n.startswith(head) or re.match(rf"{n}\s+\w+\s*=", head) or head.strip() == n
                                          for n in names)
 
 
 class LocalBrain(Brain):
+    lookup = "Use the weather tool for weather and web_search for everything else, then answer from the results."
+
     async def session(self) -> None:
         try:
             import faster_whisper  # noqa: F401
@@ -154,7 +172,7 @@ class LocalBrain(Brain):
             print(f"local: {self.model}, {vram} MB, whisper on {self.ears.device}", flush=True)
             self.start_audio()
             self.ui.caption("it", "Ready.", False)
-            self.ui.status("listening")
+            self.state("listening")
             jobs = [asyncio.create_task(self._hear()), asyncio.create_task(self._type())]
             try:
                 done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
@@ -186,6 +204,12 @@ class LocalBrain(Brain):
                         self.ui.caption("it", f"Downloading {self.model}, first time only: {pct}%", False)
         return True
 
+    def do_later(self, text: str) -> None:
+        self.say(text)
+
+    def voice(self, text: str) -> bytes:
+        return self.mouth.say(text) if self.mouth else super().voice(text)
+
     async def _get_mouth(self) -> Mouth | None:
         def progress(name: str, pct: int) -> None:
             self.ui.caption("it", f"Downloading voices, first time only: {name} {pct}%", False)
@@ -201,7 +225,7 @@ class LocalBrain(Brain):
     def _body(self, messages: list[dict]) -> dict:
         return {
             "model": self.model, "messages": messages, "stream": True, "keep_alive": "20m",
-            "tools": [{"type": "function", "function": t} for t in TOOLS],
+            "tools": [{"type": "function", "function": t} for t in [*self.hands.skills.tools(), *TOOLS]],
             "options": {"num_ctx": 8192, "temperature": 0.2, "num_predict": 600},
         }  # fmt: skip
 
@@ -220,13 +244,23 @@ class LocalBrain(Brain):
         while True:
             pcm = b"".join([await self.mic.get() for _ in range(3)])
             started, audio = await asyncio.to_thread(self.ears.feed, pcm)
+            if self.ears.on:
+                self.hearing()
             if started:
                 self.audio.hush()  # let the user cut in
             if audio is None:
                 continue
+            self.state("thinking")
             text = await asyncio.to_thread(self.ears.transcribe, audio)
             if len(re.sub(r"\W", "", text)) > 1:
+                self.followups += 1
+                if self._wake and self.followups > 3 and not self.hands.asking and not self.hands.wants_yes:
+                    self._until = 0.0  # probably other people talking, so wait for the name again
+                    self.state("listening")
+                    continue
                 await self._begin(text)
+            elif not self.turn or self.turn.done():
+                self.state("listening")
 
     async def _type(self) -> None:
         while True:
@@ -238,6 +272,7 @@ class LocalBrain(Brain):
             self.ui.caption("you", text, append=False)
             self.hands.answer(answer)
             return
+        self.hands.heard(text, self.settings.name)
         stopping = guard.STOP.fullmatch(guard.without_name(text, self.settings.name))
         if self.turn and not self.turn.done():
             self.turn.cancel()
@@ -245,8 +280,12 @@ class LocalBrain(Brain):
             await asyncio.gather(self.turn, return_exceptions=True)
         self.audio.hush()
         self.ui.caption("you", text, append=False)
+        if (voice := guard.voice_request(text, self.settings.name)) is not None:
+            self.hands.skills.sound("voice", voice)
+            self.ui.caption("it", "My voice is on." if voice else "My voice is off. I still listen and answer here.", append=False)
+            stopping = True
         if stopping:
-            self.ui.status("listening")
+            self.state("listening")
             return
         self.turn = asyncio.create_task(self._turn(text))
 
@@ -256,16 +295,25 @@ class LocalBrain(Brain):
         self.history.append({"role": "user", "content": text})
         speech: asyncio.Queue[str | None] = asyncio.Queue()
         speaker = asyncio.create_task(self._speak(speech))
+        acted = nudged = False
         try:
             for _ in range(MAX_STEPS):
-                self.ui.status("thinking")
+                self.state("thinking")
                 said, calls = await self._ask(speech)
                 message = {"role": "assistant", "content": said}
                 if calls:
                     message["tool_calls"] = calls
                 self.history.append(message)
                 if not calls:
-                    break
+                    if acted or not empty_claim(said):
+                        break
+                    if nudged:
+                        self.ui.problem("It said that, but didn't actually do anything. Try saying it another way.")
+                        break
+                    nudged = True
+                    self.history.append({"role": "system", "content": NUDGE})
+                    continue
+                acted = True
                 for call in calls:
                     fn = call["function"]
                     result = await asyncio.shield(self.act(fn["name"], fn.get("arguments") or {}))
@@ -276,7 +324,7 @@ class LocalBrain(Brain):
                 speech.put_nowait("I've taken a lot of steps without finishing, so I stopped. What should I do?")
             speech.put_nowait(None)
             await speaker
-            self.ui.status("listening")
+            self.state("listening")
         except httpx.HTTPError as e:
             self.ui.problem(f"Qwen stopped answering ({type(e).__name__}). Is Ollama still running?")
         finally:
@@ -294,7 +342,10 @@ class LocalBrain(Brain):
         asked = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), "")
         acted = bool(self.history) and self.history[-1]["role"] == "tool"
         note = "[The screen right now. "
-        note += "This is after your action. If the request is done, say briefly that you did it. " if acted else ""
+        if acted and self.history[-1].get("tool_name") in skills.NAMES:
+            note = "[The tool result above came from the background, not from the screen. Answer from it now, in a sentence or two. "
+        elif acted:
+            note += "This is after your action. If the request is done, say briefly that you did it. "
         note += "Speak Hebrew.]" if re.search("[\u0590-\u05ff]", asked) else "Speak the language of my request.]"
         look = {"role": "user", "content": note,
                 "images": [base64.b64encode(jpeg).decode()]}  # fmt: skip
@@ -335,7 +386,7 @@ class LocalBrain(Brain):
                 self.ui.caption("it", said, append=False)
         if pending.strip():
             speech.put_nowait(pending)
-        print(f"[qwen] {time.monotonic() - began:.2f}s {[c['function'] for c in calls]} {said[:120]!r}", flush=True)
+        print(f"[qwen] {time.monotonic() - began:.2f}s {[c['function'].get('name') for c in calls]}", flush=True)
         return said, calls
 
     async def _speak(self, speech: asyncio.Queue) -> None:
@@ -344,7 +395,7 @@ class LocalBrain(Brain):
                 continue
             try:
                 self.audio.play(await asyncio.to_thread(self.mouth.say, text))
-                self.ui.status("speaking")
+                self.state("speaking")
             except Exception as e:  # noqa: BLE001 - captions still show the answer
                 print(f"speech failed: {e}", flush=True)
                 self.ui.problem("No voice available right now, so I'm answering in text.")

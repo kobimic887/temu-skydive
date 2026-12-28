@@ -9,7 +9,8 @@ and it answers out loud.
 2. Paste a free Gemini key in Settings ([get one here](https://aistudio.google.com/apikey)).
 3. Press **Start** or **Ctrl+Shift+Space** and talk.
 
-Press **Esc twice** to stop everything. Hiding the panel leaves the parachute in the tray.
+Press **Ctrl+Alt+M** to mute or unmute the microphone, also in a game: a low beep means muted, a high one means on. Both
+shortcuts can be changed in Settings. Press **Esc twice** to stop everything. Hiding the panel leaves the parachute in the tray.
 
 ## Name and updates
 
@@ -23,6 +24,7 @@ button: click it, and the app updates and reopens by itself. Your key and settin
 | Speed per step | under a second to about 2 s | about 2 s |
 | Hears and speaks with | Gemini Live | Whisper, Kokoro (English), Phonikud (Hebrew) |
 | Privacy | screen and mic go to Google, which may train on free-tier data | everything stays on the PC |
+| Web search | Google | free search engines and Google News |
 | Limits | free daily quota | needs an NVIDIA card with 8 GB or more |
 
 For Qwen, run `install-local.bat` once and switch **Brain** in Settings. It picks the model by itself: Qwen3-VL 8B on
@@ -31,12 +33,42 @@ For Qwen, run `install-local.bat` once and switch **Brain** in Settings. It pick
 ## What it asks before doing
 
 Sending, posting, buying, deleting, installing, calling, and pressing Enter in chats and terminals. It shows what is
-about to happen and waits 30 seconds for a click or a spoken "yes" or "כן". No answer means no. It never types into
+about to happen, asks out loud, and waits 30 seconds for a click or a spoken "yes" or "כן". No answer means no. It never types into
 password fields and refuses card numbers. This is enforced in `temu_skydive/guard.py` and `actions.py`, not in the
 prompt.
 
 It goes by the names Windows reports for buttons. An unlabeled icon that the model also describes wrongly could slip
 through, so keep an eye on it around money and private chats.
+
+## Memory, reminders and his name
+
+- "Remember that my sister is called Noa." "When I say work mode, open Discord and Chrome." See, edit or delete all of it
+  under **Memory** in Settings. Passwords and card numbers are never saved.
+- "Remind me in 20 minutes to check the oven." "Every day at 9, tell me to drink water." The app has to be open.
+- "Mute yourself" turns its voice off; it keeps listening and answers in writing until you say "unmute". "Stop listening"
+  turns the microphone off, and the button on the panel turns it back on.
+- "Give me a briefing." "How's my PC doing?"
+- Turn on **Only answer when I say the name** and it sleeps until it hears the name. The listening for the name happens on
+  the PC, so nothing goes to Google before that. After an answer it stays awake for about 8 seconds for a follow-up.
+
+## Gmail, Calendar and other apps
+
+In Settings press **Gmail, Calendar and more**, get a free Composio key, paste it, and press **Connect** next to an app. Then:
+
+- "Any new mail?" "Read the one from Dana." "Reply that I'll be ten minutes late." "What's on my calendar tomorrow?"
+- "Every day at 9, check my mail and give me a briefing." Scheduled tasks need a session to be on.
+
+It reads in the background, also during a game. Sending, adding or changing anything shows you exactly what goes out and
+waits for your yes. Composio holds the sign-in to your accounts and its free plan has a monthly limit. With the Gemini
+brain, the mail it reads also goes to Google. Personal WhatsApp isn't available this way (only WhatsApp Business is), so for
+that it uses the WhatsApp app on your screen.
+
+## While you play
+
+Ask for the weather, news or a price and it looks it up in the background and tells you, without touching the mouse or
+the active window. Volume and music keys work too. If a request does need the screen while a full-screen game is running,
+it asks first and only goes ahead on your own "yes". Pages that only work in a browser are read in a hidden one. Use the Gemini brain while gaming: Qwen shares the graphics card
+with the game. In full-screen games a double Esc only stops it while it is controlling the PC, since Esc is the menu key.
 
 ## Good to know
 

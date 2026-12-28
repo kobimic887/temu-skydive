@@ -5,15 +5,18 @@
 
 import io
 import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from temu_skydive import config, local, voices
+from temu_skydive import config, local, skills, voices
 from temu_skydive.gemini import GeminiBrain
 from temu_skydive.screen import Frame
 
+skills.DATA_DIR = Path(tempfile.mkdtemp())  # never the real memory
 W, H = 2560, 1440
 FONT = "C:/Windows/Fonts/segoeui.ttf"
 
@@ -24,6 +27,7 @@ class Desk:
     def __init__(self):
         self.app, self.dark, self.chat, self.text, self.sent, self.focus = "settings", False, "Maya", "", [], ""
         self.log, self.miss = [], 0
+        self.wants_yes, self.skills = False, skills.Skills()
         self.stop, self.asking, self.frame = threading.Event(), False, None
 
     def buttons(self):
@@ -69,12 +73,17 @@ class Desk:
     def answer(self, yes):
         pass
 
+    def heard(self, text, name=""):
+        pass
+
     def halt(self):
         self.stop.set()
 
     def run(self, name, args):
-        time.sleep(0.35)
         self.log.append((name, args))
+        if name in skills.NAMES:
+            return self.skills.run(name, args)
+        time.sleep(0.35)
         ok, r = True, "Done."
         if name == "click":
             x, y = float(args["x"]) / 1000 * W, float(args["y"]) / 1000 * H

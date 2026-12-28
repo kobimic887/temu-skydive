@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
+import threading
 import time
 from ctypes import wintypes as w
 
@@ -75,6 +77,7 @@ ALIASES = {
     "arrowdown": "down", "option": "alt", "mute": "volumemute",
 }  # fmt: skip
 EXTENDED = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x5B, 0x2C, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB3}
+MEDIA = {"volumemute", "volumedown", "volumeup", "nexttrack", "prevtrack", "playpause"}
 MODIFIERS = ("ctrl", "shift", "alt", "win")
 
 
@@ -260,6 +263,17 @@ def monitor_rect(hwnd: int) -> tuple[int, int, int, int]:
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
+def fullscreen(hwnd: int) -> bool:
+    """A game or video filling the whole monitor. A maximized window has a caption, so it doesn't count."""
+    if not hwnd or user32.GetWindowLongPtrW(hwnd, -16) & 0xC00000 == 0xC00000:
+        return False
+    r = w.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    left, top, width, height = monitor_rect(hwnd)
+    covers = r.left <= left and r.top <= top and r.right >= left + width and r.bottom >= top + height
+    return covers and process_of(hwnd).lower() != "explorer.exe"  # the desktop itself
+
+
 def hide_from_capture(hwnd: int) -> None:
     user32.SetWindowDisplayAffinity(hwnd, 0x11)
 
@@ -271,15 +285,53 @@ def set_click_through(hwnd: int, on: bool) -> None:
         user32.SetWindowLongPtrW(hwnd, -20, new)
 
 
-def hotkey_loop(combo: str, on_press, on_fail) -> None:
-    """Blocks its thread for the life of the app."""
+def shortcut(combo: str) -> tuple[int, int]:
+    """'ctrl+alt+m' -> what Windows wants. Raises ValueError if it can't be a system-wide shortcut."""
     names = parse_keys(combo)
-    mods = sum({"alt": 1, "ctrl": 2, "shift": 4, "win": 8}[n] for n in names if n in MODIFIERS) | 0x4000
-    key = next((n for n in names if n not in MODIFIERS), None)
-    if key is None or not user32.RegisterHotKey(None, 1, mods, VK[key]):
-        on_fail()
-        return
-    msg = w.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        if msg.message == 0x0312:
-            on_press()
+    keys = [n for n in names if n not in MODIFIERS]
+    if len(keys) != 1:
+        raise ValueError("use one key together with Ctrl, Alt or Shift")
+    if set(names) <= {"shift", *keys} and not re.fullmatch(r"f\d+", keys[0]):
+        raise ValueError("add Ctrl or Alt, or use an F key, or you couldn't type that letter any more")
+    return sum({"alt": 1, "ctrl": 2, "shift": 4, "win": 8}[n] for n in names if n in MODIFIERS) | 0x4000, VK[keys[0]]
+
+
+class Hotkey:
+    """A system-wide shortcut that can be changed while the app runs."""
+
+    def __init__(self, on_press, on_fail) -> None:
+        self.on_press, self.on_fail = on_press, on_fail
+        self.combo, self._thread, self._id = "", None, 0
+
+    def set(self, combo: str) -> None:
+        if combo == self.combo:
+            return
+        if self._thread and self._thread.is_alive():
+            user32.PostThreadMessageW(self._id, 0x0012, 0, 0)  # WM_QUIT
+            self._thread.join(1)
+        self.combo, self._thread = combo, None
+        if not combo:
+            return
+        ready = threading.Event()
+        self._thread = threading.Thread(target=self._loop, args=(combo, ready), daemon=True)
+        self._thread.start()
+        ready.wait(1)
+
+    def _loop(self, combo: str, ready: threading.Event) -> None:
+        msg = w.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # makes the queue that WM_QUIT is posted to
+        self._id = ctypes.windll.kernel32.GetCurrentThreadId()
+        try:
+            taken = not user32.RegisterHotKey(None, 1, *shortcut(combo))
+        except ValueError:
+            taken = True
+        ready.set()
+        if taken:
+            self.on_fail(combo)
+            return
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:
+                    self.on_press()
+        finally:
+            user32.UnregisterHotKey(None, 1)

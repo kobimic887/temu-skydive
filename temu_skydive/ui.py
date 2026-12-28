@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+import io
 import math
 import threading
 import time
+import wave
+import webbrowser
+import winsound
 
 from PySide6.QtCore import QEasingCurve, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
-    QMessageBox, QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )  # fmt: skip
 
-from . import __version__, config, update, win
+from . import __version__, apps, config, update, win
 from .actions import Hands
-from .audio import devices
+from .skills import Memory, Skills
+from .audio import OUT_RATE, devices
+from .voices import windows_voice
+from .wake import usable
 
 INK, SOFT, SKY, PAPER, ORANGE = "#12263a", "#587086", "#2b8ae2", "#f8fbfe", "#ea580c"
 TOPMOST = (
@@ -26,9 +33,11 @@ STATES = {
     "off": "Ready",
     "connecting": "Connecting…",
     "listening": "Listening",
+    "asleep": "Asleep",
     "thinking": "Thinking…",
     "speaking": "Speaking",
     "acting": "Working…",
+    "searching": "Looking it up…",
     "asking": "Waiting for your OK",
 }
 STYLE = f"""
@@ -210,14 +219,14 @@ class Glyph(QWidget):
         self.update()
 
     def _tick(self) -> None:
-        goal = 0.62 + 0.38 * min(1, self.level * 1.6) if self.state == "listening" else 0.95
+        goal = 0.3 if self.state == "asleep" else 0.62 + 0.38 * min(1, self.level * 1.6) if self.state == "listening" else 0.95
         self._shown += (goal - self._shown) * 0.25
         self.update()
 
     def paintEvent(self, _e) -> None:
-        busy = self.state in ("thinking", "acting", "speaking", "connecting")
+        busy = self.state in ("thinking", "acting", "searching", "speaking", "connecting")
         sway = 9 * math.sin(time.monotonic() * 3.2) if busy else 0
-        color = {"off": SOFT, "acting": ORANGE, "asking": ORANGE}.get(self.state, SKY)
+        color = {"off": SOFT, "asleep": SOFT, "acting": ORANGE, "asking": ORANGE}.get(self.state, SKY)
         draw_chute(QPainter(self), QRectF(4, 3, 36, 38), color, sway, self._shown)
 
 
@@ -238,6 +247,10 @@ class Bridge(QObject):
     s_halt = Signal()
     s_update = Signal(object)
     s_updated = Signal(str)
+    s_reminder = Signal(str, bool)
+    s_sound = Signal(str, bool)
+    s_mute_key = Signal()
+    s_apps = Signal(object, str)  # connected apps, or what went wrong
 
     def __init__(self) -> None:
         super().__init__()
@@ -246,6 +259,7 @@ class Bridge(QObject):
         self.level, self.ended = self.s_level.emit, self.s_ended.emit
         self.glide, self.pulse, self.mark = self.s_glide.emit, self.s_pulse.emit, self.s_mark.emit
         self.ask, self.ask_done = self.s_ask.emit, self.s_ask_done.emit
+        self.sound = self.s_sound.emit
 
     def caption(self, who: str, text: str, append: bool) -> None:
         self.s_caption.emit(who, text, append)  # emit itself takes no keyword arguments
@@ -288,10 +302,18 @@ class Panel(QWidget):
             (bridge.s_pulse, self.cursor_.pulse), (bridge.s_mark, self._mark), (bridge.s_ask, self._ask),
             (bridge.s_ask_done, self._ask_done), (bridge.s_toggle, self.toggle), (bridge.s_halt, self.stop),
             (bridge.s_update, self._offer), (bridge.s_updated, self._updated),
+            (bridge.s_reminder, self._remind), (bridge.s_sound, self._sound),
+            (bridge.s_mute_key, self._mute_key),
         ):  # fmt: skip
             signal.connect(slot)
+        fail = lambda combo: bridge.problem(f"{combo} is taken by another app. Pick another shortcut in settings.")  # noqa: E731
+        self.keys = win.Hotkey(bridge.s_toggle.emit, fail), win.Hotkey(bridge.s_mute_key.emit, fail)
         self._status("off")
         self._place()
+
+    def set_shortcuts(self) -> None:
+        for key, combo in zip(self.keys, (self.settings.hotkey, self.settings.mute_key), strict=True):
+            key.set(combo)
 
     def _button(self, icon: str, tip: str, slot, checkable: bool = False) -> QToolButton:
         b = QToolButton(text=icon, toolTip=tip, checkable=checkable)
@@ -440,6 +462,17 @@ class Panel(QWidget):
         if self.brain:
             self.brain.speak(not off)
 
+    def _mute_key(self) -> None:
+        """Works from inside a game, so it has to be heard rather than seen."""
+        if not self.brain:
+            return
+        self.mic.toggle()
+        tone = 440 if self.mic.isChecked() else 880
+        threading.Thread(target=winsound.Beep, args=(tone, 120), daemon=True).start()
+
+    def _sound(self, what: str, on: bool) -> None:
+        (self.mic if what == "mic" else self.voice).setChecked(not on)  # same as pressing the button
+
     # --- signals from the brain ---
 
     def _status(self, state: str) -> None:
@@ -447,8 +480,9 @@ class Panel(QWidget):
             state = "asking"
         running = state != "off"
         self.glyph.set_state(state)
-        text = f"{self.settings.name} is ready" if state == "off" else STATES[state]
-        if state == "listening" and self.mic.isChecked():
+        name = self.settings.name
+        text = {"off": f"{name} is ready", "asleep": f"Say “{name}”"}.get(state, STATES[state])
+        if state in ("listening", "asleep") and self.mic.isChecked():
             text = "Mic off, type below"
         self.state.setText(text)
         self.start.setVisible(not running)
@@ -511,12 +545,25 @@ class Panel(QWidget):
             self._fit()
 
     def open_settings(self) -> None:
-        if not SettingsDialog(self.settings, self).exec():
+        if not SettingsDialog(self.settings, self, self.hands.skills, self.bridge).exec():
             return
+        self.set_shortcuts()
         if self.brain:
             self._problem("Saved. Press stop and start again to use the new settings.")
         else:
             self._status("off")
+
+    # --- reminders ---
+
+    def _remind(self, text: str, task: bool = False) -> None:
+        self.show()  # never takes focus, so a game keeps running
+        self.it.setProperty("full", "")
+        self._caption("it", f"{'Scheduled' if task else 'Reminder'}: {text}", False)
+        QApplication.beep()
+        if self.brain:
+            (self.brain.do_later if task else self.brain.announce)(text)
+        elif self.settings.speak:
+            threading.Thread(target=say_without_session, args=(text,), daemon=True).start()
 
     # --- updates ---
 
@@ -551,8 +598,130 @@ class Panel(QWidget):
         self._fit()
 
 
+class MemoryDialog(QDialog):
+    def __init__(self, memory: Memory, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("Memory")
+        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
+        self.resize(460, 340)
+        self.memory = memory
+        col = QVBoxLayout(self)
+        col.addWidget(QLabel("One thing per line. Change or delete anything. It is stored only on this PC, but the\n"
+                             "Gemini brain sends it to Google so it can use it."))  # fmt: skip
+        self.box = QPlainTextEdit("\n".join(r["text"] for r in memory.rows))
+        self.box.setPlaceholderText("Nothing yet. Say “remember that…”")
+        col.addWidget(self.box)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        col.addWidget(buttons)
+
+    def _save(self) -> None:
+        self.memory.replace(self.box.toPlainText().split("\n"))
+        self.accept()
+
+
+class AppsDialog(QDialog):
+    """Connecting accounts. All network work happens on threads and comes back through the bridge."""
+
+    def __init__(self, link: apps.Apps, bridge: Bridge, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("Connected apps")
+        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
+        self.setMinimumWidth(460)
+        self.apps, self.bridge, self.stop = link, bridge, threading.Event()
+        col = QVBoxLayout(self)
+        col.setContentsMargins(20, 20, 20, 20)
+        col.setSpacing(10)
+        about = QLabel(
+            "Uses Composio, a free service that holds the sign-in to your accounts. Mail and events it reads for you go "
+            "through Composio, and to Google too with the Gemini brain. Sending or changing anything always asks you first.",
+            wordWrap=True,
+        )
+        col.addWidget(about)
+        row = QHBoxLayout()
+        self.key = QLineEdit(echoMode=QLineEdit.EchoMode.Password)
+        saved = bool(config.get_api_key("composio"))
+        self.key.setPlaceholderText("Saved. Paste a new one to replace it" if saved else "Paste your Composio key")
+        self.save = QPushButton("Save key", clicked=self._save)
+        row.addWidget(self.key)
+        row.addWidget(self.save)
+        col.addLayout(row)
+        page = QLabel(f'<a href="{apps.KEYS_PAGE}">Get a free Composio key</a>')
+        page.setOpenExternalLinks(True)
+        col.addWidget(page)
+        grid = QGridLayout()
+        self.buttons: dict[str, QPushButton] = {}
+        for i, (slug, name) in enumerate(apps.APPS.items()):
+            grid.addWidget(QLabel(name), i, 0)
+            self.buttons[slug] = QPushButton("Connect", clicked=lambda _=False, s=slug: self._toggle(s))
+            grid.addWidget(self.buttons[slug], i, 1)
+        col.addLayout(grid)
+        self.note = QLabel(wordWrap=True)
+        col.addWidget(self.note)
+        bridge.s_apps.connect(self._show)
+        self._show(dict(link.connected), "")
+        self._usable(saved)
+        if saved:
+            self._work(link.refresh, "Checking what is connected…")
+
+    def _usable(self, on: bool) -> None:
+        for b in self.buttons.values():
+            b.setEnabled(on)
+
+    def _work(self, fn, note: str) -> None:
+        self.note.setText(note)
+
+        def run() -> None:
+            try:
+                fn()
+                self.bridge.s_apps.emit(dict(self.apps.connected), "")
+            except Exception as e:  # noqa: BLE001 - shown in the window
+                self.bridge.s_apps.emit(None, str(e)[:240])
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show(self, connected: dict | None, error: str) -> None:
+        if connected is not None:
+            for slug, b in self.buttons.items():
+                b.setText("Disconnect" if slug in connected else "Connect")
+        self.note.setText(error[:1].upper() + error[1:])
+        self._usable(bool(config.get_api_key("composio")))
+
+    def _save(self) -> None:
+        key = self.key.text().strip()
+        if not key:
+            return
+        try:
+            config.set_api_key(key, "composio")
+        except Exception as e:  # noqa: BLE001 - keyring backends raise their own types
+            self.note.setText(f"Windows couldn't store the key: {e}")
+            return
+        self.key.clear()
+        self.key.setPlaceholderText("Saved. Paste a new one to replace it")
+        self._work(self.apps.refresh, "Checking the key…")
+
+    def _toggle(self, slug: str) -> None:
+        self._usable(False)
+        if slug in self.apps.connected:
+            self._work(lambda: self.apps.disconnect(slug), "Disconnecting…")
+            return
+
+        def connect() -> None:
+            webbrowser.open(self.apps.link(slug))
+            if not apps.wait_until_connected(self.apps, slug, self.stop) and not self.stop.is_set():
+                raise apps.AppError(f"{apps.APPS[slug]} wasn't connected. Press Connect to try again.")
+
+        self._work(connect, "Finish signing in in your browser. This window notices by itself.")
+
+    def done(self, code: int) -> None:
+        self.stop.set()
+        self.bridge.s_apps.disconnect(self._show)
+        super().done(code)
+
+
 class SettingsDialog(QDialog):
-    def __init__(self, settings: config.Settings, parent: QWidget) -> None:
+    def __init__(self, settings: config.Settings, parent: QWidget, skills: Skills, bridge: Bridge) -> None:
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle(f"{config.APP} settings")
         self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
@@ -563,6 +732,17 @@ class SettingsDialog(QDialog):
         form.setContentsMargins(20, 20, 20, 20)
         self.name = QLineEdit(settings.name, maxLength=24)
         form.addRow("Assistant's name", self.name)
+        self.wake = QCheckBox("Only answer when I say the name")
+        self.wake.setChecked(settings.wake)
+        form.addRow("", self.wake)
+        remembers = QPushButton("See and edit memory", clicked=lambda: MemoryDialog(skills.memory, self).exec())
+        form.addRow("Memory", remembers)
+        accounts = QPushButton("Gmail, Calendar and more", clicked=lambda: AppsDialog(skills.apps, bridge, self).exec())
+        form.addRow("Connected apps", accounts)
+        self.user = QLineEdit(settings.user, maxLength=24, placeholderText="What it calls you")
+        form.addRow("Your name", self.user)
+        self.city = QLineEdit(settings.city, maxLength=60, placeholderText="For weather, e.g. Haifa")
+        form.addRow("Your city", self.city)
         self.brain = QComboBox()
         self.brain.addItem("Gemini, free cloud (fastest)", "gemini")
         self.brain.addItem("Qwen on my NVIDIA GPU (private)", "local")
@@ -578,6 +758,9 @@ class SettingsDialog(QDialog):
         self.voice.addItems(config.VOICES)
         self.voice.setCurrentText(settings.voice)
         form.addRow("Gemini voice", self.voice)
+        self.hotkey, self.mute_key = self._shortcut(settings.hotkey), self._shortcut(settings.mute_key)
+        form.addRow("Start and stop key", self.hotkey)
+        form.addRow("Mute key", self.mute_key)
         self.mic = self._devices("input", settings.mic)
         self.speaker = self._devices("output", settings.speaker)
         form.addRow("Microphone", self.mic)
@@ -594,6 +777,13 @@ class SettingsDialog(QDialog):
         form.addRow(buttons)
 
     @staticmethod
+    def _shortcut(combo: str) -> QKeySequenceEdit:
+        box = QKeySequenceEdit(QKeySequence(combo))
+        box.setMaximumSequenceLength(1)
+        box.setClearButtonEnabled(True)
+        return box
+
+    @staticmethod
     def _devices(kind: str, chosen: str) -> QComboBox:
         box = QComboBox()
         box.addItem("Windows default", "")
@@ -607,10 +797,23 @@ class SettingsDialog(QDialog):
             "While a session is on, your screen and microphone go to Google. On the free tier Google may use them to "
             "improve its products, so close private things first."
             if self.brain.currentData() == "gemini" else
-            "Everything stays on this PC: screen, microphone and voice. The first start downloads about 5 to 9 GB."
+            "Your screen, microphone and voice stay on this PC; only web and weather lookups go online. The first start "
+            "downloads about 5 to 9 GB."
         )  # fmt: skip
 
     def _save(self) -> None:
+        if self.wake.isChecked() and not usable(config.clean_name(self.name.text())):
+            QMessageBox.warning(self, config.APP, "To listen for the name, write it in English letters, at least 3 of them.")
+            return
+        combos = [b.keySequence().toString().lower().replace("meta", "win") for b in (self.hotkey, self.mute_key)]
+        try:
+            for combo in filter(None, combos):
+                win.shortcut(combo)
+            if combos[0] and combos[0] == combos[1]:
+                raise ValueError("start and mute need different keys")
+        except ValueError as e:
+            QMessageBox.warning(self, config.APP, f"That shortcut won't work: {e}.")
+            return
         key = self.key.text().strip()
         if key:
             try:
@@ -619,10 +822,28 @@ class SettingsDialog(QDialog):
                 QMessageBox.warning(self, config.APP, f"Windows couldn't store the key: {e}")
                 return
         self.s.name = config.clean_name(self.name.text())
+        self.s.hotkey, self.s.mute_key = combos
+        self.s.wake = self.wake.isChecked()
+        self.s.user = " ".join(self.user.text().split())
+        self.s.city = " ".join(self.city.text().split())
         self.s.brain, self.s.voice = self.brain.currentData(), self.voice.currentText()
         self.s.mic, self.s.speaker = self.mic.currentData(), self.speaker.currentData()
         self.s.save()
         self.accept()
+
+
+def say_without_session(text: str) -> None:
+    try:
+        pcm = windows_voice(f"Reminder: {text}", "You have a reminder.")
+        box = io.BytesIO()
+        with wave.open(box, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(OUT_RATE)
+            w.writeframes(pcm)
+        winsound.PlaySound(box.getvalue(), winsound.SND_MEMORY)
+    except Exception as e:  # noqa: BLE001 - it is on the panel too
+        print(f"couldn't say the reminder: {type(e).__name__}: {e}", flush=True)
 
 
 def tray(app: QApplication, panel: Panel, hotkey: str) -> QSystemTrayIcon:
@@ -651,7 +872,9 @@ def watch(hands: Hands, bridge: Bridge) -> None:
         down = win.key_down("esc")
         if down and not was_down and time.monotonic() - win.last_injected > 0.15:
             now = time.monotonic()
-            if now - last < 1.0:
+            if win.fullscreen(hands.window) and not hands.busy:
+                last = 0.0  # in a game Esc is the menu key, and there is nothing to stop
+            elif now - last < 1.0:
                 hands.halt()  # right now, without waiting for the UI thread
                 bridge.s_halt.emit()
                 last = 0.0
@@ -672,9 +895,15 @@ def look_for_updates(bridge: Bridge) -> None:
         time.sleep(4 * 3600)
 
 
-def start_threads(hands: Hands, bridge: Bridge, hotkey: str) -> None:
-    fail = lambda: bridge.problem(f"{hotkey} is taken by another app. Use the tray icon instead.")  # noqa: E731
+def watch_reminders(hands: Hands, bridge: Bridge) -> None:
+    while True:
+        time.sleep(1)
+        for text, task in hands.skills.reminders.due():
+            bridge.s_reminder.emit(text, task)
+
+
+def start_threads(hands: Hands, bridge: Bridge) -> None:
     for fn, args in (
-        (watch, (hands, bridge)), (look_for_updates, (bridge,)), (hands.load_apps, ()), (win.hotkey_loop, (hotkey, bridge.s_toggle.emit, fail))
+        (watch, (hands, bridge)), (look_for_updates, (bridge,)), (watch_reminders, (hands, bridge)), (hands.load_apps, ()),
     ):  # fmt: skip
         threading.Thread(target=fn, args=args, daemon=True).start()

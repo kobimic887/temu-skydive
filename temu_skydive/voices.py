@@ -52,6 +52,26 @@ def download(progress) -> None:
         part.replace(path)
 
 
+def windows_voice(text: str, instead: str = "I need your OK. Yes or no?") -> bytes:
+    """The voice built into Windows. Used for approval questions while Gemini has to stay silent."""
+    import comtypes
+    import comtypes.client
+
+    comtypes.CoInitialize()
+    voice = comtypes.client.CreateObject("SAPI.SpVoice")
+    hebrew = bool(re.search(f"[{_HE}]", text))
+    voices = voice.GetVoices(f"Language={'40D' if hebrew else '409'}")
+    if hebrew and not voices.Count:  # few PCs have a Hebrew voice, but the card shows the details anyway
+        text, voices = instead, voice.GetVoices("Language=409")
+    if voices.Count:
+        voice.Voice = voices.Item(0)
+    stream = comtypes.client.CreateObject("SAPI.SpMemoryStream")
+    stream.Format.Type = 26  # 24 kHz, 16 bit, mono
+    voice.AudioOutputStream = stream
+    voice.Speak(text)
+    return bytes(stream.GetData())
+
+
 class Mouth:
     def __init__(self) -> None:
         from kokoro_onnx import Kokoro

@@ -36,7 +36,8 @@ def main() -> int:
 
     panel = Panel(bridge, hands, settings, make_brain)
     app.tray = tray(app, panel, settings.hotkey)
-    start_threads(hands, bridge, settings.hotkey)
+    start_threads(hands, bridge)
+    panel.set_shortcuts()
     app.aboutToQuit.connect(panel.stop)
     panel.show()
     code = app.exec()
