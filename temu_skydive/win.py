@@ -1,0 +1,285 @@
+"""Thin ctypes layer over Win32: input, windows, hotkeys. All coordinates are physical pixels."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import time
+from ctypes import wintypes as w
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+ULONG_PTR = ctypes.c_size_t
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD), ("dwFlags", w.DWORD),
+                ("time", w.DWORD), ("dwExtraInfo", ULONG_PTR)]  # fmt: skip
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD), ("time", w.DWORD),
+                ("dwExtraInfo", ULONG_PTR)]  # fmt: skip
+
+
+class _U(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", w.DWORD), ("u", _U)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
+
+
+user32.GetForegroundWindow.restype = w.HWND
+user32.SetForegroundWindow.argtypes = [w.HWND]
+user32.IsWindow.argtypes = [w.HWND]
+user32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+user32.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
+user32.MonitorFromWindow.restype = w.HMONITOR
+user32.GetMonitorInfoW.argtypes = [w.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowDisplayAffinity.argtypes = [w.HWND, w.DWORD]
+user32.SendInput.argtypes = [w.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+kernel32.OpenProcess.restype = w.HANDLE
+kernel32.CloseHandle.argtypes = [w.HANDLE]
+kernel32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+advapi32.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+advapi32.GetTokenInformation.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD)]
+
+VK = {
+    "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "enter": 0x0D, "tab": 0x09, "esc": 0x1B,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "insert": 0x2D, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "capslock": 0x14, "printscreen": 0x2C, "volumemute": 0xAD, "volumedown": 0xAE, "volumeup": 0xAF,
+    "nexttrack": 0xB0, "prevtrack": 0xB1, "playpause": 0xB3,
+    ";": 0xBA, "=": 0xBB, ",": 0xBC, "-": 0xBD, ".": 0xBE, "/": 0xBF, "`": 0xC0, "[": 0xDB, "\\": 0xDC,
+    "]": 0xDD, "'": 0xDE,
+    **{f"f{i}": 0x6F + i for i in range(1, 25)},
+    **{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"},
+}  # fmt: skip
+ALIASES = {
+    "control": "ctrl", "return": "enter", "escape": "esc", "windows": "win", "super": "win", "meta": "win",
+    "cmd": "win", "del": "delete", "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup",
+    "page_down": "pagedown", "plus": "=", "arrowleft": "left", "arrowright": "right", "arrowup": "up",
+    "arrowdown": "down", "option": "alt", "mute": "volumemute",
+}  # fmt: skip
+EXTENDED = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x5B, 0x2C, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB3}
+MODIFIERS = ("ctrl", "shift", "alt", "win")
+
+
+def parse_keys(combo: str) -> list[str]:
+    """'Ctrl+Shift+T' -> ['ctrl', 'shift', 't']. Raises ValueError on unknown keys."""
+    parts = [p.strip().lower() for p in combo.replace("++", "+plus").split("+") if p.strip()]
+    names = [ALIASES.get(p, p) for p in parts]
+    if not names:
+        raise ValueError("no keys given")
+    for n in names:
+        if n not in VK:
+            raise ValueError(f"unknown key: {n}")
+    return sorted(set(names), key=lambda n: (MODIFIERS.index(n) if n in MODIFIERS else 9, names.index(n)))
+
+
+# --- input -------------------------------------------------------------------
+
+last_injected = 0.0  # so the Esc watcher can tell our keys from the user's
+
+
+def _send(items: list[INPUT]) -> None:
+    global last_injected
+    last_injected = time.monotonic()
+    arr = (INPUT * len(items))(*items)
+    sent = user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+    last_injected = time.monotonic()
+    if sent != len(items):
+        raise OSError("Windows blocked the input")
+
+
+def _key(vk: int, up: bool = False) -> INPUT:
+    flags = (2 if up else 0) | (1 if vk in EXTENDED else 0)
+    return INPUT(type=1, ki=KEYBDINPUT(vk, user32.MapVirtualKeyW(vk, 0), flags, 0, 0))
+
+
+def press(names: list[str]) -> None:
+    vks = [VK[n] for n in names]
+    try:
+        _send([_key(v) for v in vks])
+        time.sleep(0.03)
+    finally:
+        _send([_key(v, True) for v in reversed(vks)])
+
+
+def type_unicode(text: str) -> None:
+    items = []
+    for char in text:
+        data = char.encode("utf-16-le")
+        units = [int.from_bytes(data[i : i + 2], "little") for i in range(0, len(data), 2)]
+        # Emoji are two units. Both go down before either comes up, or apps see two broken halves.
+        items += [INPUT(type=1, ki=KEYBDINPUT(0, u, 4, 0, 0)) for u in units]
+        items += [INPUT(type=1, ki=KEYBDINPUT(0, u, 6, 0, 0)) for u in units]
+    if items:
+        _send(items)
+
+
+def _mouse(flags: int, data: int = 0) -> INPUT:
+    return INPUT(type=0, mi=MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, 0))
+
+
+_BUTTON = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}
+
+
+def cursor_pos() -> tuple[int, int]:
+    p = w.POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+def move_to(x: int, y: int) -> None:
+    global last_injected
+    last_injected = time.monotonic()
+    user32.SetCursorPos(int(x), int(y))
+    _send([_mouse(1)])  # zero-distance move, so apps get a real hover event
+
+
+def click(button: str = "left", count: int = 1) -> None:
+    down, up = _BUTTON[button]
+    for _ in range(count):
+        _send([_mouse(down)])
+        time.sleep(0.02)
+        _send([_mouse(up)])
+        time.sleep(0.04)
+
+
+def drag(x1: int, y1: int, x2: int, y2: int) -> None:
+    move_to(x1, y1)
+    time.sleep(0.05)
+    _send([_mouse(2)])
+    try:
+        for i in range(1, 21):
+            move_to(round(x1 + (x2 - x1) * i / 20), round(y1 + (y2 - y1) * i / 20))
+            time.sleep(0.015)
+    finally:
+        _send([_mouse(4)])
+
+
+def wheel(dx: int, dy: int) -> None:
+    """Notches. Positive dy scrolls down, positive dx scrolls right."""
+    if dy:
+        _send([_mouse(0x0800, -120 * dy)])
+    if dx:
+        _send([_mouse(0x1000, 120 * dx)])
+
+
+def key_down(name: str) -> bool:
+    return bool(user32.GetAsyncKeyState(VK[name]) & 0x8000)
+
+
+# --- windows -----------------------------------------------------------------
+
+
+def foreground() -> int:
+    return user32.GetForegroundWindow() or 0
+
+
+def title_of(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buf, 512)
+    return buf.value
+
+
+def pid_of(hwnd: int) -> int:
+    pid = w.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def is_ours(hwnd: int) -> bool:
+    return bool(hwnd) and pid_of(hwnd) == os.getpid()
+
+
+def process_of(hwnd: int) -> str:
+    h = kernel32.OpenProcess(0x1000, False, pid_of(hwnd))
+    if not h:
+        return ""
+    try:
+        size = w.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(1024)
+        ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+        return os.path.basename(buf.value) if ok else ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _elevated(process_handle: int) -> bool:
+    token = w.HANDLE()
+    if not advapi32.OpenProcessToken(process_handle, 8, ctypes.byref(token)):
+        return True  # we aren't allowed to look, so it outranks us
+    try:
+        value, size = w.DWORD(), w.DWORD()
+        advapi32.GetTokenInformation(token, 20, ctypes.byref(value), 4, ctypes.byref(size))
+        return bool(value.value)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def outranks_us(hwnd: int) -> bool:
+    """Windows silently drops input sent to apps running as administrator. Detect it instead."""
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        return False
+    h = kernel32.OpenProcess(0x1000, False, pid_of(hwnd))
+    if not h:
+        return False
+    try:
+        return _elevated(h)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def focus(hwnd: int) -> bool:
+    if hwnd and user32.IsWindow(hwnd):
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.05)
+    return foreground() == hwnd
+
+
+def monitor_rect(hwnd: int) -> tuple[int, int, int, int]:
+    """left, top, width, height of the monitor showing hwnd (or the primary one)."""
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 1 if not hwnd else 2), ctypes.byref(info))
+    r = info.rcMonitor
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def hide_from_capture(hwnd: int) -> None:
+    user32.SetWindowDisplayAffinity(hwnd, 0x11)
+
+
+def set_click_through(hwnd: int, on: bool) -> None:
+    style = user32.GetWindowLongPtrW(hwnd, -20)
+    new = (style | 0x80020) if on else (style & ~0x20)
+    if new != style:
+        user32.SetWindowLongPtrW(hwnd, -20, new)
+
+
+def hotkey_loop(combo: str, on_press, on_fail) -> None:
+    """Blocks its thread for the life of the app."""
+    names = parse_keys(combo)
+    mods = sum({"alt": 1, "ctrl": 2, "shift": 4, "win": 8}[n] for n in names if n in MODIFIERS) | 0x4000
+    key = next((n for n in names if n not in MODIFIERS), None)
+    if key is None or not user32.RegisterHotKey(None, 1, mods, VK[key]):
+        on_fail()
+        return
+    msg = w.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == 0x0312:
+            on_press()

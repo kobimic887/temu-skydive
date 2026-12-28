@@ -1,0 +1,680 @@
+"""The panel at the top of the screen, the assistant's own cursor, on-screen marks and settings."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+
+from PySide6.QtCore import QEasingCurve, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QMessageBox, QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
+)  # fmt: skip
+
+from . import __version__, config, update, win
+from .actions import Hands
+from .audio import devices
+
+INK, SOFT, SKY, PAPER, ORANGE = "#12263a", "#587086", "#2b8ae2", "#f8fbfe", "#ea580c"
+TOPMOST = (
+    Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+    | Qt.WindowType.NoDropShadowWindowHint
+)  # fmt: skip
+STATES = {
+    "off": "Ready",
+    "connecting": "Connecting…",
+    "listening": "Listening",
+    "thinking": "Thinking…",
+    "speaking": "Speaking",
+    "acting": "Working…",
+    "asking": "Waiting for your OK",
+}
+STYLE = f"""
+#card {{ background: {PAPER}; border: 1px solid #c9dbea; border-radius: 20px; }}
+QLabel {{ color: {INK}; }}
+#state {{ font-weight: 600; }}
+#you {{ color: {SOFT}; }}
+#problem {{ color: #a33205; }}
+QLineEdit#ask {{ background: #e8f1f9; color: {INK}; border: 1px solid transparent; border-radius: 10px;
+  padding: 7px 11px; selection-background-color: {SKY}; }}
+QLineEdit#ask:focus {{ border-color: {SKY}; background: white; }}
+QToolButton {{ border: none; border-radius: 9px; color: {INK}; padding: 6px;
+  font-family: "Segoe Fluent Icons","Segoe MDL2 Assets"; font-size: 16px; }}
+QToolButton:hover {{ background: #dfebf5; }}
+QToolButton:focus {{ border: 1px solid {SKY}; }}
+QToolButton:checked {{ color: #a33205; background: #fdeadf; }}
+#review {{ background: #fff1e6; border: 1px solid #f6c8a5; border-radius: 13px; }}
+#review QLabel {{ color: #4a2106; }}
+#reviewTitle {{ font-weight: 600; }}
+QPushButton {{ border-radius: 9px; padding: 7px 16px; font-weight: 600; color: {INK}; background: #e3edf6; border: none; }}
+QPushButton:hover {{ background: #d3e3f1; }}
+QPushButton:focus {{ border: 2px solid {SKY}; }}
+QPushButton#go {{ background: {ORANGE}; color: white; }}
+QPushButton#go:hover {{ background: #c94a08; }}
+"""
+
+
+def draw_chute(p: QPainter, box: QRectF, color: str, sway: float = 0.0, puff: float = 1.0) -> None:
+    """The mark: a parachute. puff 0 is packed, 1 is open."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.translate(box.center().x(), box.top())
+    p.rotate(sway)
+    w, h = box.width() / 2 * (0.5 + 0.5 * puff), box.height()
+    top = QPainterPath(QPointF(-w, h * 0.46))
+    top.cubicTo(-w, -h * 0.13, w, -h * 0.13, w, h * 0.46)
+    for a, b in ((w, w / 3), (w / 3, -w / 3), (-w / 3, -w)):
+        top.quadTo((a + b) / 2, h * 0.33, b, h * 0.46)
+    p.setPen(QPen(QColor(color), max(1.0, h / 24)))
+    for x in (-w, -w / 3, w / 3, w):
+        p.drawLine(QPointF(x, h * 0.45), QPointF(0, h * 0.86))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    p.drawPath(top)
+    p.drawEllipse(QPointF(0, h * 0.9), h * 0.09, h * 0.09)
+    p.restore()
+
+
+def app_icon() -> QIcon:
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    draw_chute(p, QRectF(4, 4, 56, 56), ORANGE)
+    p.end()
+    return QIcon(pm)
+
+
+def to_qt(x: int, y: int) -> QPoint:
+    """Physical pixels to Qt's scaled coordinates. Qt keeps each screen's physical origin."""
+    for s in QGuiApplication.screens():
+        g, r = s.geometry(), s.devicePixelRatio()
+        if g.x() <= x < g.x() + g.width() * r and g.y() <= y < g.y() + g.height() * r:
+            return QPoint(round(g.x() + (x - g.x()) / r), round(g.y() + (y - g.y()) / r))
+    return QPoint(x, y)
+
+
+class Ghost(QWidget):
+    """Base for things drawn over the desktop that nobody can click, capture or focus."""
+
+    def __init__(self) -> None:
+        super().__init__(None, TOPMOST | Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        win.hide_from_capture(int(self.winId()))
+
+
+class Cursor(Ghost):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(84, 84)
+        self._ring = 0.0
+        self._move = QVariantAnimation(self, easingCurve=QEasingCurve(QEasingCurve.Type.InOutCubic))
+        self._move.valueChanged.connect(lambda p: self.move(p - QPoint(42, 42)))
+        self._pulse = QVariantAnimation(self, startValue=1.0, endValue=0.0, duration=380)
+        self._pulse.valueChanged.connect(self._set_ring)
+        self._hide = QTimer(self, singleShot=True, interval=5000)
+        self._hide.timeout.connect(self.hide)
+
+    def _set_ring(self, v: float) -> None:
+        self._ring = v
+        self.update()
+
+    def glide(self, x: int, y: int, ms: int) -> None:
+        end = to_qt(x, y)
+        start = self.pos() + QPoint(42, 42) if self.isVisible() else to_qt(*win.cursor_pos())
+        self._move.stop()
+        self._move.setStartValue(start)
+        self._move.setEndValue(end)
+        self._move.setDuration(ms)
+        self.show()
+        self._move.start()
+        self._hide.start()
+
+    def pulse(self) -> None:
+        self._pulse.stop()
+        self._pulse.start()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._ring:
+            c = QColor(ORANGE)
+            c.setAlphaF(self._ring)
+            p.setPen(QPen(c, 3))
+            r = 10 + 28 * (1 - self._ring)
+            p.drawEllipse(QPointF(42, 42), r, r)
+        arrow = QPainterPath(QPointF(42, 42))
+        for x, y in ((42, 64), (47.5, 59), (51.5, 67.5), (55.5, 65.7), (51.6, 57.4), (59, 57)):
+            arrow.lineTo(x, y)
+        arrow.closeSubpath()
+        p.setPen(QPen(QColor("white"), 2.2, j=Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QColor(ORANGE))
+        p.drawPath(arrow)
+
+
+class Mark(Ghost):
+    def __init__(self, x: int, y: int, shape: str, note: str) -> None:
+        super().__init__()
+        self.shape, self.note = shape, note
+        self.setFont(QFont("Segoe UI", 11, QFont.Weight.DemiBold))
+        self.text = self.fontMetrics().boundingRect(QRect(0, 0, 260, 400), Qt.TextFlag.TextWordWrap, note)
+        width, height = max(140, self.text.width() + 34), 128 + self.text.height() + 22
+        at = to_qt(x, y)
+        screen = (QGuiApplication.screenAt(at) or QGuiApplication.primaryScreen()).geometry()
+        self.below = at.y() + height - 64 < screen.bottom()
+        left = max(screen.left(), min(at.x() - width // 2, screen.right() - width))
+        self.setGeometry(left, at.y() - 64 if self.below else at.y() + 64 - height, width, height)
+        self.spot = QPointF(at - self.pos())
+        self.show()
+        QTimer.singleShot(7000, self.close)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(ORANGE), 4, c=Qt.PenCapStyle.RoundCap))
+        way = 1 if self.below else -1
+        if self.shape == "arrow":
+            tail = self.spot + QPointF(0, 58 * way)
+            p.drawLine(tail, self.spot + QPointF(0, 6 * way))
+            for dx in (-12, 12):
+                p.drawLine(self.spot + QPointF(0, 6 * way), self.spot + QPointF(dx, 20 * way))
+        else:
+            p.drawEllipse(self.spot, 44, 44)
+        box = QRectF(0, 0, self.text.width() + 28, self.text.height() + 16)
+        box.moveCenter(QPointF(self.width() / 2, 0))
+        box.moveTop(self.spot.y() + 62) if self.below else box.moveBottom(self.spot.y() - 62)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(INK))
+        p.drawRoundedRect(box, 10, 10)
+        p.setPen(QColor("white"))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.note)
+
+
+class Glyph(QWidget):
+    """Shows the state at a glance: packed when off, opening with your voice, swaying while it works."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(44, 44)
+        self.state, self.level, self._shown = "off", 0.0, 0.3
+        self._timer = QTimer(self, interval=33)
+        self._timer.timeout.connect(self._tick)
+
+    def set_state(self, state: str) -> None:
+        self.state = state
+        self._timer.stop() if state == "off" else self._timer.start()
+        if state == "off":
+            self._shown = 0.3
+        self.update()
+
+    def _tick(self) -> None:
+        goal = 0.62 + 0.38 * min(1, self.level * 1.6) if self.state == "listening" else 0.95
+        self._shown += (goal - self._shown) * 0.25
+        self.update()
+
+    def paintEvent(self, _e) -> None:
+        busy = self.state in ("thinking", "acting", "speaking", "connecting")
+        sway = 9 * math.sin(time.monotonic() * 3.2) if busy else 0
+        color = {"off": SOFT, "acting": ORANGE, "asking": ORANGE}.get(self.state, SKY)
+        draw_chute(QPainter(self), QRectF(4, 3, 36, 38), color, sway, self._shown)
+
+
+class Bridge(QObject):
+    """Turns calls from worker threads into Qt signals. Implements both UI and Face."""
+
+    s_status = Signal(str)
+    s_caption = Signal(str, str, bool)
+    s_problem = Signal(str)
+    s_level = Signal(float)
+    s_ended = Signal()
+    s_glide = Signal(int, int, int)
+    s_pulse = Signal()
+    s_mark = Signal(int, int, str, str)
+    s_ask = Signal(str, str, str, int)
+    s_ask_done = Signal()
+    s_toggle = Signal()
+    s_halt = Signal()
+    s_update = Signal(object)
+    s_updated = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.panel_hwnd = 0
+        self.status, self.problem = self.s_status.emit, self.s_problem.emit
+        self.level, self.ended = self.s_level.emit, self.s_ended.emit
+        self.glide, self.pulse, self.mark = self.s_glide.emit, self.s_pulse.emit, self.s_mark.emit
+        self.ask, self.ask_done = self.s_ask.emit, self.s_ask_done.emit
+
+    def caption(self, who: str, text: str, append: bool) -> None:
+        self.s_caption.emit(who, text, append)  # emit itself takes no keyword arguments
+
+    def pass_through(self, on: bool) -> None:
+        if self.panel_hwnd:
+            win.set_click_through(self.panel_hwnd, on)
+
+    def covers(self, x: int, y: int) -> bool:
+        r = win.w.RECT()
+        return bool(
+            self.panel_hwnd and win.user32.IsWindowVisible(self.panel_hwnd)
+            and win.user32.GetWindowRect(self.panel_hwnd, win.ctypes.byref(r))
+            and r.left <= x < r.right and r.top <= y < r.bottom
+        )  # fmt: skip
+
+
+class Panel(QWidget):
+    def __init__(self, bridge: Bridge, hands: Hands, settings: config.Settings, make_brain) -> None:
+        super().__init__(None, TOPMOST)
+        self.bridge, self.hands, self.settings, self.make_brain = bridge, hands, settings, make_brain
+        self.brain = None
+        self._drag: QPoint | None = None
+        self._deadline = 0.0
+        self.setWindowTitle(config.APP)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setStyleSheet(STYLE)
+        self.setFont(QFont("Segoe UI", 10))
+        self.setFixedWidth(480)
+        self._build()
+        self.cursor_ = Cursor()
+        self.marks: list[Mark] = []
+        hwnd = int(self.winId())
+        win.hide_from_capture(hwnd)
+        bridge.panel_hwnd = hwnd
+        for signal, slot in (
+            (bridge.s_status, self._status), (bridge.s_caption, self._caption), (bridge.s_problem, self._problem),
+            (bridge.s_level, self._level), (bridge.s_ended, self._ended), (bridge.s_glide, self.cursor_.glide),
+            (bridge.s_pulse, self.cursor_.pulse), (bridge.s_mark, self._mark), (bridge.s_ask, self._ask),
+            (bridge.s_ask_done, self._ask_done), (bridge.s_toggle, self.toggle), (bridge.s_halt, self.stop),
+            (bridge.s_update, self._offer), (bridge.s_updated, self._updated),
+        ):  # fmt: skip
+            signal.connect(slot)
+        self._status("off")
+        self._place()
+
+    def _button(self, icon: str, tip: str, slot, checkable: bool = False) -> QToolButton:
+        b = QToolButton(text=icon, toolTip=tip, checkable=checkable)
+        b.setAccessibleName(tip)
+        (b.toggled if checkable else b.clicked).connect(slot)
+        return b
+
+    def _label(self, name: str) -> QLabel:
+        label = QLabel(objectName=name, wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        label.hide()
+        return label
+
+    def _build(self) -> None:
+        card = QFrame(objectName="card")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(card)
+        col = QVBoxLayout(card)
+        col.setContentsMargins(14, 10, 14, 13)
+        col.setSpacing(7)
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        self.glyph = Glyph()
+        self.state = QLabel(objectName="state")
+        self.start = QPushButton("Start", objectName="go", clicked=self.toggle)
+        self.mic = self._button("\ue720", "Mute microphone", self._mute, True)
+        self.voice = self._button("\ue767", "Turn voice off", self._speak, True)
+        self.voice.setChecked(not self.settings.speak)
+        self.halt = self._button("\ue71a", "Stop (Esc twice)", self.stop)
+        self.gear = self._button("\ue713", "Settings", self.open_settings)
+        self.close_ = self._button("\ue711", "Hide", self._dismiss)
+        top.addWidget(self.glyph)
+        top.addWidget(self.state, 1)
+        for b in (self.start, self.mic, self.voice, self.halt, self.gear, self.close_):
+            top.addWidget(b)
+        col.addLayout(top)
+        self.you, self.it, self.trouble = self._label("you"), self._label("it"), self._label("problem")
+        for label in (self.you, self.it, self.trouble):
+            col.addWidget(label)
+        self.news = QFrame()
+        line = QHBoxLayout(self.news)
+        line.setContentsMargins(0, 0, 0, 0)
+        self.news_text = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.news_go = QPushButton("Update", clicked=self._update)
+        line.addWidget(self.news_text, 1)
+        line.addWidget(self.news_go)
+        self.news.hide()
+        col.addWidget(self.news)
+        self.review = QFrame(objectName="review")
+        box = QVBoxLayout(self.review)
+        self.r_title = QLabel(objectName="reviewTitle", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.r_detail = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        row = QHBoxLayout()
+        self.r_time = QLabel()
+        self.r_no = QPushButton("Don't", clicked=lambda: self.hands.answer(False))
+        self.r_yes = QPushButton("Do it", objectName="go", clicked=lambda: self.hands.answer(True))
+        row.addWidget(self.r_time, 1)
+        row.addWidget(self.r_no)
+        row.addWidget(self.r_yes)
+        box.addWidget(self.r_title)
+        box.addWidget(self.r_detail)
+        box.addLayout(row)
+        self.review.hide()
+        col.addWidget(self.review)
+        self.input = QLineEdit(objectName="ask", placeholderText="Tell me what to do, or just talk")
+        self.input.returnPressed.connect(self._send)
+        col.addWidget(self.input)
+        self._count = QTimer(self, interval=250)
+        self._count.timeout.connect(self._tick)
+
+    # --- window ---
+
+    def _place(self) -> None:
+        area = QGuiApplication.primaryScreen().availableGeometry()
+        self.adjustSize()
+        self.move(area.center().x() - self.width() // 2, area.top() + 10)
+
+    def _fit(self) -> None:
+        self.layout().activate()
+        self.resize(self.width(), self.layout().totalHeightForWidth(self.width()))
+
+    def mousePressEvent(self, e) -> None:
+        self._drag = e.globalPosition().toPoint() - self.pos()
+
+    def mouseMoveEvent(self, e) -> None:
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, _e) -> None:
+        self._drag = None
+
+    def _dismiss(self) -> None:
+        self.stop()
+        self.hide()
+
+    # --- session ---
+
+    def toggle(self) -> None:
+        if self.brain:
+            self.stop()
+            return
+        self.show()
+        self.raise_()
+        self.begin()
+
+    def begin(self) -> None:
+        for label in (self.you, self.it, self.trouble):
+            label.hide()
+        self._fit()
+        if self.settings.brain == "gemini" and not config.get_api_key():
+            self.open_settings()
+            if not config.get_api_key() and self.settings.brain == "gemini":
+                return
+        self.hands.reset()
+        self.brain = self.make_brain()
+        self.brain.muted = self.mic.isChecked()
+        self._status("connecting")
+        self.brain.start()
+
+    def stop(self) -> None:
+        if self.brain:
+            self.brain.quit()
+        self.cursor_.hide()
+
+    def _send(self) -> None:
+        text = self.input.text().strip()
+        if not text:
+            return
+        if not self.brain:
+            self.begin()
+        if self.brain:
+            self.input.clear()
+            self.brain.say(text)
+
+    def _mute(self, on: bool) -> None:
+        self.mic.setText("\uf781" if on else "\ue720")
+        self.mic.setToolTip("Unmute microphone" if on else "Mute microphone")
+        if self.brain:
+            self.brain.mute(on)
+
+    def _speak(self, off: bool) -> None:
+        self.voice.setText("\ue74f" if off else "\ue767")
+        self.voice.setToolTip("Turn voice on" if off else "Turn voice off")
+        self.settings.speak = not off
+        self.settings.save()
+        if self.brain:
+            self.brain.speak(not off)
+
+    # --- signals from the brain ---
+
+    def _status(self, state: str) -> None:
+        if self.review.isVisible() and state != "off":
+            state = "asking"
+        running = state != "off"
+        self.glyph.set_state(state)
+        text = f"{self.settings.name} is ready" if state == "off" else STATES[state]
+        if state == "listening" and self.mic.isChecked():
+            text = "Mic off, type below"
+        self.state.setText(text)
+        self.start.setVisible(not running)
+        for b in (self.mic, self.voice, self.halt):
+            b.setVisible(running)
+
+    def _caption(self, who: str, text: str, append: bool) -> None:
+        label = self.you if who == "you" else self.it
+        if who == "you" and not append:
+            self.it.hide()
+            self.it.setText("")
+        full = (label.property("full") or "") + text if append else text
+        label.setProperty("full", full)
+        shown = full.strip()
+        label.setText(shown if len(shown) < 280 else "…" + shown[-280:])
+        rtl = any("\u0590" <= c <= "\u06ff" for c in shown)
+        label.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
+        label.show()
+        self._fit()
+
+    def _problem(self, text: str) -> None:
+        self.trouble.setText(text)
+        self.trouble.show()
+        self.show()
+        self._fit()
+
+    def _level(self, v: float) -> None:
+        self.glyph.level = v
+
+    def _ended(self) -> None:
+        self.brain = None
+        self._ask_done()
+        self._status("off")
+
+    def _mark(self, x: int, y: int, shape: str, note: str) -> None:
+        self.marks = [m for m in self.marks if m.isVisible()]
+        self.marks.append(Mark(x, y, shape, note))
+
+    def _ask(self, title: str, detail: str, reason: str, seconds: int) -> None:
+        self.r_title.setText(f"{title}?")
+        self.r_detail.setText(f"{detail}\nAsking because {reason}.")
+        self._deadline = time.monotonic() + seconds
+        self.review.show()
+        self.show()
+        self.raise_()
+        self._status("asking")
+        self._tick()
+        self._count.start()
+        self._fit()
+        QApplication.beep()
+
+    def _tick(self) -> None:
+        left = max(0, math.ceil(self._deadline - time.monotonic()))
+        self.r_time.setText(f"Say yes or no. Skipping in {left}s")
+
+    def _ask_done(self) -> None:
+        self._count.stop()
+        if self.review.isVisible():
+            self.review.hide()
+            self._fit()
+
+    def open_settings(self) -> None:
+        if not SettingsDialog(self.settings, self).exec():
+            return
+        if self.brain:
+            self._problem("Saved. Press stop and start again to use the new settings.")
+        else:
+            self._status("off")
+
+    # --- updates ---
+
+    def _offer(self, found: update.Update) -> None:
+        self.found = found
+        self.news_text.setText(f"Version {found.version} is out.")
+        self.news.show()
+        self._fit()
+
+    def _update(self) -> None:
+        self.stop()
+        self.news_go.setEnabled(False)
+        self.news_text.setText("Updating…")
+
+        def work() -> None:
+            try:
+                update.install(self.found)
+                self.bridge.s_updated.emit("")
+            except Exception as e:  # noqa: BLE001 - whatever failed, the old version is still in place
+                print(f"update failed: {type(e).__name__}: {e}", flush=True)
+                self.bridge.s_updated.emit(str(e)[:120] or type(e).__name__)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _updated(self, error: str) -> None:
+        if not error:
+            update.restart()
+            QApplication.quit()
+            return
+        self.news_go.setEnabled(True)
+        self.news_text.setText(f"The update didn't work: {error}. Nothing was changed.")
+        self._fit()
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: config.Settings, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle(f"{config.APP} settings")
+        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
+        self.setMinimumWidth(460)
+        self.s = settings
+        form = QFormLayout(self)
+        form.setSpacing(12)
+        form.setContentsMargins(20, 20, 20, 20)
+        self.name = QLineEdit(settings.name, maxLength=24)
+        form.addRow("Assistant's name", self.name)
+        self.brain = QComboBox()
+        self.brain.addItem("Gemini, free cloud (fastest)", "gemini")
+        self.brain.addItem("Qwen on my NVIDIA GPU (private)", "local")
+        self.brain.setCurrentIndex(self.brain.findData(settings.brain))
+        form.addRow("Brain", self.brain)
+        self.key = QLineEdit(echoMode=QLineEdit.EchoMode.Password)
+        self.key.setPlaceholderText("Saved. Paste a new one to replace it" if config.get_api_key() else "Paste your key")
+        form.addRow("Gemini key", self.key)
+        link = QLabel('<a href="https://aistudio.google.com/apikey">Get a free key from Google</a>')
+        link.setOpenExternalLinks(True)
+        form.addRow("", link)
+        self.voice = QComboBox()
+        self.voice.addItems(config.VOICES)
+        self.voice.setCurrentText(settings.voice)
+        form.addRow("Gemini voice", self.voice)
+        self.mic = self._devices("input", settings.mic)
+        self.speaker = self._devices("output", settings.speaker)
+        form.addRow("Microphone", self.mic)
+        form.addRow("Speaker", self.speaker)
+        self.note = QLabel(wordWrap=True)
+        form.addRow(self.note)
+        self.brain.currentIndexChanged.connect(self._explain)
+        self._explain()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        version = QLabel(f"Version {__version__}")
+        form.addRow("", version)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    @staticmethod
+    def _devices(kind: str, chosen: str) -> QComboBox:
+        box = QComboBox()
+        box.addItem("Windows default", "")
+        for name in devices(kind):
+            box.addItem(name, name)
+        box.setCurrentIndex(max(0, box.findData(chosen)))
+        return box
+
+    def _explain(self) -> None:
+        self.note.setText(
+            "While a session is on, your screen and microphone go to Google. On the free tier Google may use them to "
+            "improve its products, so close private things first."
+            if self.brain.currentData() == "gemini" else
+            "Everything stays on this PC: screen, microphone and voice. The first start downloads about 5 to 9 GB."
+        )  # fmt: skip
+
+    def _save(self) -> None:
+        key = self.key.text().strip()
+        if key:
+            try:
+                config.set_api_key(key)
+            except Exception as e:  # noqa: BLE001 - keyring backends raise their own types
+                QMessageBox.warning(self, config.APP, f"Windows couldn't store the key: {e}")
+                return
+        self.s.name = config.clean_name(self.name.text())
+        self.s.brain, self.s.voice = self.brain.currentData(), self.voice.currentText()
+        self.s.mic, self.s.speaker = self.mic.currentData(), self.speaker.currentData()
+        self.s.save()
+        self.accept()
+
+
+def tray(app: QApplication, panel: Panel, hotkey: str) -> QSystemTrayIcon:
+    icon = QSystemTrayIcon(app_icon(), app)
+    icon.setToolTip(f"{config.APP} ({hotkey})")
+    menu = QMenu()
+    for text, slot in (
+        ("Start or stop", panel.toggle), ("Show panel", panel.show), ("Settings", panel.open_settings), ("Quit", app.quit)
+    ):  # fmt: skip
+        action = QAction(text, menu)
+        action.triggered.connect(slot)
+        menu.addAction(action)
+    icon.setContextMenu(menu)
+    icon.activated.connect(lambda why: why == QSystemTrayIcon.ActivationReason.Trigger and panel.show())
+    icon.menu = menu  # keep it alive
+    icon.show()
+    return icon
+
+
+def watch(hands: Hands, bridge: Bridge) -> None:
+    """Runs on its own thread: the user's mouse, and Esc pressed twice within a second."""
+    was_down, last = False, 0.0
+    while True:
+        time.sleep(0.03)
+        hands.watch()
+        down = win.key_down("esc")
+        if down and not was_down and time.monotonic() - win.last_injected > 0.15:
+            now = time.monotonic()
+            if now - last < 1.0:
+                hands.halt()  # right now, without waiting for the UI thread
+                bridge.s_halt.emit()
+                last = 0.0
+            else:
+                last = now
+        was_down = down
+
+
+def look_for_updates(bridge: Bridge) -> None:
+    """At start and every few hours. Failing is fine: being offline is not an error."""
+    while not update.is_checkout():
+        try:
+            if found := update.check():
+                bridge.s_update.emit(found)
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"no update check: {type(e).__name__}: {e}", flush=True)
+        time.sleep(4 * 3600)
+
+
+def start_threads(hands: Hands, bridge: Bridge, hotkey: str) -> None:
+    fail = lambda: bridge.problem(f"{hotkey} is taken by another app. Use the tray icon instead.")  # noqa: E731
+    for fn, args in (
+        (watch, (hands, bridge)), (look_for_updates, (bridge,)), (hands.load_apps, ()), (win.hotkey_loop, (hotkey, bridge.s_toggle.emit, fail))
+    ):  # fmt: skip
+        threading.Thread(target=fn, args=args, daemon=True).start()

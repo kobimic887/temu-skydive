@@ -1,0 +1,183 @@
+"""Runs the real tool code against a fake Windows, so no test ever touches the mouse."""
+
+import threading
+import time
+
+import pytest
+
+from temu_skydive import actions, uia, win
+from temu_skydive.screen import Frame
+
+SEND = uia.Element("Send", "button", 900, 900, 980, 940)
+SEARCH = uia.Element("Search", "field", 100, 100, 400, 140)
+
+
+class FakeFace:
+    def __init__(self):
+        self.asked, self.reply, self.hands = [], None, None
+
+    def ask(self, title, detail, reason, seconds):
+        self.asked.append((title, detail, reason))
+        if self.reply is not None:
+            threading.Timer(0.02, self.reply).start()
+
+    def covers(self, x, y):
+        return False
+
+    def __getattr__(self, _name):
+        return lambda *a: None
+
+
+class FakeReader:
+    def __init__(self, items):
+        self.items, self.focus = items, uia.NOTHING
+
+    def elements(self, hwnd, timeout=1):
+        return self.items
+
+    def at(self, x, y):
+        return next((e for e in self.items if e.contains(x, y)), uia.NOTHING)
+
+    def focused(self):
+        return self.focus
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    done = []
+    state = {"title": "Chat | Discord", "process": "Discord.exe", "hwnd": 77}
+    fake = {
+        "foreground": lambda: state["hwnd"], "is_ours": lambda h: h == 1, "title_of": lambda h: state["title"],
+        "process_of": lambda h: state["process"], "outranks_us": lambda h: state.get("admin", False),
+        "cursor_pos": lambda: (0, 0), "focus": lambda h: True,
+        "move_to": lambda x, y: done.append(("move", x, y)), "click": lambda b, n: done.append(("click", b, n)),
+        "press": lambda k: done.append(("press", tuple(k))), "type_unicode": lambda t: done.append(("type", t)),
+        "wheel": lambda x, y: done.append(("wheel", x, y)), "drag": lambda *a: done.append(("drag", *a)),
+    }  # fmt: skip
+    for k, v in fake.items():
+        monkeypatch.setattr(win, k, v)
+    monkeypatch.setattr(actions, "log_action", lambda *a: None)
+    monkeypatch.setattr(actions, "APPROVAL_SECONDS", 0.3)
+    monkeypatch.setattr(uia, "Reader", lambda: FakeReader([SEND, SEARCH]))
+    face = FakeFace()
+    hands = actions.Hands(face)
+    hands.frame = Frame(b"", 0, 0, 1000, 1000)
+    hands._user_moved = -100
+    return hands, face, done, state
+
+
+def acted(done):
+    return [d for d in done if d[0] != "move"]
+
+
+def test_harmless_click_snaps_to_the_real_control(rig):
+    hands, face, done, _ = rig
+    r = hands.run("click", {"target": "search field", "x": 420, "y": 150})
+    assert r["ok"] and not face.asked
+    assert done == [("move", 250, 120), ("click", "left", 1)]
+
+
+@pytest.mark.parametrize("args", [
+    {"target": "Send", "x": 940, "y": 920},
+    {"target": "harmless icon", "x": 940, "y": 920},
+])
+@pytest.mark.parametrize("reply", ["silence", "no"])
+def test_send_without_approval_never_clicks(rig, args, reply):
+    hands, face, done, _ = rig
+    face.reply = (lambda: hands.answer(False)) if reply == "no" else None
+    r = hands.run("click", args)
+    assert not r["ok"] and face.asked and not acted(done)
+
+
+def test_send_with_approval_clicks_once(rig):
+    hands, face, done, _ = rig
+    face.reply = lambda: hands.answer(True)
+    assert hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    assert acted(done) == [("click", "left", 1)]
+    # The next one needs its own approval.
+    face.reply = None
+    assert not hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    assert len(acted(done)) == 1
+
+
+def test_an_early_yes_does_not_carry_over(rig):
+    hands, _, done, _ = rig
+    hands.answer(True)
+    assert not hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    assert not acted(done)
+
+
+def test_approval_is_void_if_the_screen_changed(rig):
+    hands, face, done, state = rig
+
+    def change_then_yes():
+        state["title"] = "Another chat | Discord"
+        hands.answer(True)
+
+    face.reply = change_then_yes
+    assert not hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    assert not acted(done)
+
+
+def test_enter_in_chat_shows_the_text_and_asks(rig):
+    hands, face, done, _ = rig
+    assert hands.run("type_text", {"text": "running late"})["ok"]
+    assert not hands.run("press_keys", {"keys": "enter"})["ok"]
+    assert "running late" in face.asked[0][1]
+    assert ("press", ("enter",)) not in done
+
+
+def test_line_breaks_in_chat_do_not_send(rig):
+    hands, _, done, _ = rig
+    hands.run("type_text", {"text": "a\nb"})
+    assert acted(done) == [("type", "a"), ("press", ("shift", "enter")), ("type", "b")]
+
+
+def test_terminal_line_breaks_and_passwords_refused(rig):
+    hands, _, done, state = rig
+    hands.reader.focus = uia.Element("Password", "field", 0, 0, 9, 9, password=True)
+    assert not hands.run("type_text", {"text": "x"})["ok"]
+    hands.reader.focus = uia.NOTHING
+    state["process"] = "pwsh.exe"
+    assert not hands.run("type_text", {"text": "del *\n"})["ok"]
+    assert not acted(done)
+
+
+def test_stop_cuts_a_wait_and_blocks_what_follows(rig):
+    hands, _, done, _ = rig
+    threading.Timer(0.1, hands.halt).start()
+    began = time.monotonic()
+    assert "stop" in hands.run("wait", {"seconds": 9})["result"]
+    assert time.monotonic() - began < 1
+    assert not hands.run("click", {"target": "Search", "x": 200, "y": 120})["ok"]
+    assert not acted(done)
+
+
+def test_admin_windows_and_user_mouse_are_reported(rig):
+    hands, _, done, state = rig
+    state["admin"] = True
+    assert "administrator" in hands.run("click", {"target": "Search", "x": 200, "y": 120})["result"]
+    state["admin"] = False
+    hands._user_moved = time.monotonic()
+    assert "mouse" in hands.run("click", {"target": "Search", "x": 200, "y": 120})["result"]
+    assert not acted(done)
+
+
+@pytest.mark.parametrize("name,args", [
+    ("reset", {}), ("halt", {}), ("click", {}), ("click", {"target": "a", "x": 5000, "y": 1}),
+    ("open_url", {"url": "file:///C:/Windows/System32/calc.exe"}), ("press_keys", {"keys": "banana"}),
+    ("scroll", {"direction": "up", "x": "abc", "y": 1}),
+])
+def test_bad_calls_fail_cleanly(rig, name, args):
+    hands, _, done, _ = rig
+    assert not hands.run(name, args)["ok"]
+    assert not acted(done)
+
+
+def test_app_matching(rig):
+    hands = rig[0]
+    hands._apps = {"Discord": "d", "Uninstall Discord": "u", "Google Chrome": "c", "Notepad": "n"}
+    assert hands.match_app("discord") == "Discord"
+    assert hands.match_app("chrome") == "Google Chrome"
+    assert hands.match_app("notepd") == "Notepad"
+    assert hands.match_app("photoshop") is None

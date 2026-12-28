@@ -1,0 +1,48 @@
+[project]
+name = "temu-skydive"
+dynamic = ["version"]
+description = "Talk to your Windows PC and watch it do the thing. Skydive-style, on free Gemini models."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "google-genai>=3.12",
+    "PySide6-Essentials>=6.8",
+    "sounddevice>=0.5.1",
+    "numpy>=2",
+    "mss>=10",
+    "pillow>=11",
+    "comtypes>=1.4.8",
+    "keyring>=25",
+    "livekit>=1.0",
+    "httpx>=0.27",
+    "websockets>=14",
+]
+
+[project.optional-dependencies]
+# Only for the local Qwen brain: speech-to-text on the GPU, and text-to-speech.
+local = [
+    "faster-whisper>=1.1",
+    "kokoro-onnx>=0.4.9",
+    "phonikud-tts>=0.1",
+    "nvidia-cublas-cu12==12.9.2.10; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12==9.9.0.52; sys_platform == 'win32'",
+]
+
+[project.scripts]
+temu-skydive = "temu_skydive.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "temu_skydive/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["temu_skydive"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
