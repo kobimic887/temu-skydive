@@ -80,17 +80,40 @@ def test_pc_status(kit):
 
 
 def test_autostart_toggle(monkeypatch, tmp_path):
+    import types
+
     from temu_skydive import config
 
     link = tmp_path / "Temu Skydive.lnk"
     monkeypatch.setattr(config, "STARTUP", tmp_path)
     monkeypatch.setattr(config, "START_LINK", link)
-    ran = []
-    monkeypatch.setattr(config.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(kw)
+        return types.SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(config.subprocess, "run", fake_run)
     assert not config.autostart_on()
     config.set_autostart(True)
-    assert ran and str(link) in ran[0] and "Skydive.bat" in " ".join(ran[0])
+    env = calls[0]["env"]  # the values go through the environment, not argv
+    assert env["SD_LINK"] == str(link) and "Skydive.bat" in env["SD_TARGET"] and env["SD_DESC"] == config.APP
     link.write_text("")  # the shortcut powershell would have made
     assert config.autostart_on()
     config.set_autostart(False)
     assert not link.exists()
+
+
+def test_autostart_failure_is_reported(monkeypatch, tmp_path):
+    import types
+
+    import pytest
+
+    from temu_skydive import config
+
+    monkeypatch.setattr(config, "STARTUP", tmp_path)
+    monkeypatch.setattr(config, "START_LINK", tmp_path / "x.lnk")
+    monkeypatch.setattr(config.subprocess, "run",
+                        lambda cmd, **kw: types.SimpleNamespace(returncode=1, stderr="nope", stdout=""))
+    with pytest.raises(RuntimeError, match="nope"):
+        config.set_autostart(True)

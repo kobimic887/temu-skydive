@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import time
+import winreg
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -16,7 +17,19 @@ DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / "TemuSkydive"
 SETTINGS = DATA_DIR / "settings.json"
 ACTION_LOG = DATA_DIR / "actions.jsonl"
 ROOT = Path(__file__).resolve().parent.parent
-STARTUP = Path(os.environ.get("APPDATA", Path.home())) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+def _startup_dir() -> Path:
+    """The real Startup folder, which OneDrive often redirects away from %APPDATA%."""
+    try:
+        key = r"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            return Path(os.path.expandvars(winreg.QueryValueEx(k, "Startup")[0]))
+    except OSError:
+        return Path(os.environ.get("APPDATA", Path.home())) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+
+
+STARTUP = _startup_dir()
 START_LINK = STARTUP / f"{APP}.lnk"
 
 # All of these have a free tier. If one is out of quota the next is tried.
@@ -63,14 +76,19 @@ def set_autostart(on: bool) -> None:
         START_LINK.unlink(missing_ok=True)
         return
     STARTUP.mkdir(parents=True, exist_ok=True)
+    # The paths go through the environment, not the command line: PowerShell's -Command does not fill $args.
     script = (
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($args[0]);"
-        "$s.TargetPath=$args[1];$s.WorkingDirectory=$args[2];$s.WindowStyle=7;$s.Description=$args[3];$s.Save()"
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:SD_LINK);"
+        "$s.TargetPath=$env:SD_TARGET;$s.WorkingDirectory=$env:SD_DIR;"
+        "$s.WindowStyle=7;$s.Description=$env:SD_DESC;$s.Save()"
     )
-    subprocess.run(
-        ["powershell", "-NoProfile", "-Command", script, str(START_LINK), str(ROOT / "Skydive.bat"), str(ROOT), APP],
-        check=True, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+    env = {**os.environ, "SD_LINK": str(START_LINK), "SD_TARGET": str(ROOT / "Skydive.bat"), "SD_DIR": str(ROOT), "SD_DESC": APP}
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env, capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
     )
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout or "").strip()[:200] or "PowerShell could not create the shortcut")
 
 
 def clean_name(name: str) -> str:

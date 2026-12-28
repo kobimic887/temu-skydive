@@ -29,6 +29,7 @@ from .wake import usable
 
 INK, SOFT, SKY, PAPER, ORANGE = "#12263a", "#587086", "#2b8ae2", "#f8fbfe", "#ea580c"
 VIOLET, CYAN = "#7b5cff", "#15c6d4"
+EDGE, TXT, TXT2 = "#2b3342", "#eef2f8", "#9fabbd"
 # The orb's colour for each state. A second, lighter tint gives it depth.
 ORB = {
     "off": (SOFT, "#9fb4c6"), "asleep": (SOFT, "#9fb4c6"), "connecting": (SKY, "#7ac0ff"),
@@ -51,25 +52,25 @@ STATES = {
     "asking": "Waiting for your OK",
 }
 STYLE = f"""
-#card {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffffff, stop:1 #eef5fc);
-  border: 1px solid #cfe0ef; border-radius: 22px; }}
-QLabel {{ color: {INK}; }}
-#state {{ font-weight: 700; font-size: 11pt; letter-spacing: 0.2px; }}
-#you {{ color: {SOFT}; }}
-#problem {{ color: #a33205; }}
-QLineEdit#ask {{ background: #e8f1f9; color: {INK}; border: 1px solid transparent; border-radius: 10px;
-  padding: 7px 11px; selection-background-color: {SKY}; }}
-QLineEdit#ask:focus {{ border-color: {SKY}; background: white; }}
-QToolButton {{ border: none; border-radius: 9px; color: {INK}; padding: 6px;
+#card {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #1b2334, stop:0.55 #10141e, stop:1 #080b11);
+  border: 1px solid {EDGE}; border-radius: 30px; }}
+QLabel {{ color: {TXT}; }}
+#state {{ font-weight: 700; font-size: 11pt; letter-spacing: 0.3px; color: {TXT}; }}
+#you {{ color: {TXT2}; }}
+#problem {{ color: #ff9f7a; }}
+QLineEdit#ask {{ background: #19202e; color: {TXT}; border: 1px solid #2b3342; border-radius: 14px;
+  padding: 9px 14px; selection-background-color: {SKY}; }}
+QLineEdit#ask:focus {{ border-color: {SKY}; background: #202a3c; }}
+QToolButton {{ border: none; border-radius: 11px; color: {TXT}; padding: 7px;
   font-family: "Segoe Fluent Icons","Segoe MDL2 Assets"; font-size: 16px; }}
-QToolButton:hover {{ background: #dfebf5; }}
+QToolButton:hover {{ background: rgba(255,255,255,0.10); }}
 QToolButton:focus {{ border: 1px solid {SKY}; }}
-QToolButton:checked {{ color: #a33205; background: #fdeadf; }}
-#review {{ background: #fff1e6; border: 1px solid #f6c8a5; border-radius: 13px; }}
-#review QLabel {{ color: #4a2106; }}
-#reviewTitle {{ font-weight: 600; }}
-QPushButton {{ border-radius: 9px; padding: 7px 16px; font-weight: 600; color: {INK}; background: #e3edf6; border: none; }}
-QPushButton:hover {{ background: #d3e3f1; }}
+QToolButton:checked {{ color: #ffb37a; background: rgba(234,88,12,0.24); }}
+#review {{ background: rgba(234,88,12,0.13); border: 1px solid #7c451f; border-radius: 18px; }}
+#review QLabel {{ color: #ffdcc6; }}
+#reviewTitle {{ font-weight: 700; color: #ffe9da; }}
+QPushButton {{ border-radius: 13px; padding: 8px 17px; font-weight: 600; color: {TXT}; background: #253044; border: none; }}
+QPushButton:hover {{ background: #2e3b53; }}
 QPushButton:focus {{ border: 2px solid {SKY}; }}
 QPushButton#go {{ background: {ORANGE}; color: white; }}
 QPushButton#go:hover {{ background: #c94a08; }}
@@ -458,6 +459,8 @@ class Panel(QWidget):
         self._count.timeout.connect(self._tick)
         self._clock = QTimer(self, interval=1000)
         self._clock.timeout.connect(self._countdown)
+        self._morph = QVariantAnimation(self, duration=180, easingCurve=QEasingCurve.Type.OutCubic)
+        self._morph.valueChanged.connect(lambda h: self.resize(self.width(), int(h)))
 
     # --- window ---
 
@@ -468,7 +471,15 @@ class Panel(QWidget):
 
     def _fit(self) -> None:
         self.layout().activate()
-        self.resize(self.width(), self.layout().totalHeightForWidth(self.width()))
+        target = self.layout().totalHeightForWidth(self.width())
+        if abs(target - self.height()) <= 8 or not self.isVisible():
+            self._morph.stop()
+            self.resize(self.width(), target)
+            return
+        self._morph.stop()
+        self._morph.setStartValue(self.height())
+        self._morph.setEndValue(target)
+        self._morph.start()
 
     def mousePressEvent(self, e) -> None:
         self._drag = e.globalPosition().toPoint() - self.pos()
