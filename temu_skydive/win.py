@@ -47,6 +47,8 @@ user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
 user32.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
 user32.MonitorFromWindow.restype = w.HMONITOR
 user32.GetMonitorInfoW.argtypes = [w.HMONITOR, ctypes.POINTER(MONITORINFO)]
+MONITORENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_int, w.HMONITOR, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
+user32.EnumDisplayMonitors.argtypes = [w.HDC, ctypes.c_void_p, MONITORENUMPROC, w.LPARAM]
 user32.GetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int]
 user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int, ctypes.c_ssize_t]
@@ -261,6 +263,22 @@ def monitor_rect(hwnd: int) -> tuple[int, int, int, int]:
     user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 1 if not hwnd else 2), ctypes.byref(info))
     r = info.rcMonitor
     return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def monitors() -> list[tuple[int, int, int, int]]:
+    """Every monitor as (left, top, width, height), ordered left to right the way people number screens."""
+    found: list[tuple[int, int, int, int]] = []
+
+    def each(hmon, _hdc, _lprc, _lparam):
+        info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+        user32.GetMonitorInfoW(hmon, ctypes.byref(info))
+        r = info.rcMonitor
+        found.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+        return 1
+
+    user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(each), 0)
+    found.sort(key=lambda m: (m[0], m[1]))
+    return found
 
 
 def fullscreen(hwnd: int) -> bool:

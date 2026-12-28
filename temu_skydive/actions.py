@@ -72,6 +72,9 @@ TOOLS = [
           url=_p("string", "Full http or https address")),
     _tool("read_window", "List the buttons, links and fields of the active window with exact positions. "
           "Use when the picture is too small to read or a click missed.", []),
+    _tool("look_at_screen", "Choose which monitor you see. Normally you follow the user's active window; use this when "
+          "they ask about another screen while a full-screen app keeps the focus. Works in the background.", ["which"],
+          which=_p("string", "'next' for the other screen, a number like '2', or 'back' to follow the active window again")),
     _tool("point_out", "Draw on screen to show the user where something is, without clicking it.", ["x", "y", "note"],
           x=_X, y=_Y, note=_p("string", "A few words"),
           shape=_p("string", "Default circle", enum=["circle", "arrow"])),
@@ -101,6 +104,7 @@ class Hands:
         self._user_moved = 0.0
         self._typed = ""
         self._apps: dict[str, str] = {}
+        self._screen: int | None = None  # a monitor the user pinned, or None to follow the active window
 
     # --- called by the watcher and the UI ---
 
@@ -128,6 +132,14 @@ class Hands:
         self.stop.clear()
         self._typed = ""
         self._wants_screen = self._screen_until = 0.0
+        self._screen = None
+
+    def view_rect(self) -> tuple[int, int, int, int]:
+        """The monitor to capture: the one the user pinned, or the one with their active window."""
+        mons = win.monitors()
+        if self._screen is not None and mons:
+            return mons[self._screen % len(mons)]
+        return win.monitor_rect(self.window)
 
     @property
     def window(self) -> int:
@@ -449,6 +461,28 @@ class Hands:
         if self._changed(before, 8):
             return f"Opened {app}."
         return f"Started {app}, but no new window has appeared yet."
+
+    def do_look_at_screen(self, which: str = "next") -> str:
+        mons = win.monitors()
+        n = len(mons)
+        want = str(which).strip().lower()
+        if want in ("back", "auto", "follow", "off", "active", "default"):
+            self._screen = None
+            return "Back to following your active window."
+        if n < 2:
+            return "There is only one monitor, so there is nothing to switch to."
+        active = win.monitor_rect(self.window)
+        current = self._screen if self._screen is not None else next((i for i, m in enumerate(mons) if m == active), 0)
+        if want in ("next", "other", "switch", "toggle", ""):
+            self._screen = (current + 1) % n
+        elif want.isdigit():
+            i = int(want) - 1
+            if not 0 <= i < n:
+                raise Refused(f"there are {n} monitors, numbered 1 to {n}.")
+            self._screen = i
+        else:
+            raise Refused("say 'next', a monitor number, or 'back'.")
+        return f"Now looking at screen {self._screen + 1} of {n}. Say 'look at my active screen' to follow your windows again."
 
     def do_read_window(self) -> str:
         if self.frame is None:

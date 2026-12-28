@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Protocol
 
-from . import apps, skills, win
+from . import apps, skills
 from .actions import Hands
 from .audio import Audio
 from .config import Settings, get_api_key
@@ -28,6 +28,7 @@ How to work:
 - Act right away on clear requests, one small step at a time. After each action look at the new picture and check
   that it worked before you go on. If it didn't, try another way. Use read_window when text is small or a click missed.
 - Coordinates go from 0 to 1000 on both axes of the latest picture: x=0 left, x=1000 right, y=0 top, y=1000 bottom.
+- You see one monitor at a time, the one with the active window. If the user asks about another screen, use look_at_screen.
 - Prefer the quickest route: open_app, open_url, and shortcuts like ctrl+l, ctrl+t, ctrl+f before hunting with the mouse.
 - Keep going until the whole request is done. The user can change the plan at any moment; follow the newest request.
 - If they ask how to do something or where something is, use point_out and explain instead of doing it for them.
@@ -311,7 +312,7 @@ class Brain(threading.Thread):
 
     def look(self) -> tuple[Frame, bool]:
         with self._cam_lock:
-            frame, changed = self.camera.grab(win.monitor_rect(self.hands.window))
+            frame, changed = self.camera.grab(self.hands.view_rect())
             return frame, changed
 
     async def act(self, name: str, args: dict) -> dict:

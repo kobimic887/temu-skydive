@@ -245,3 +245,27 @@ def test_approval_is_asked_out_loud_and_answered_by_voice(rig):
     hands.ask_aloud = speak_then_hear
     assert hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
     assert said == ["Click “Send”? Yes or no?"] and acted(done)
+
+
+def test_look_at_screen_switches_the_captured_monitor(rig, monkeypatch):
+    hands, _face, _done, _state = rig
+    mons = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)]
+    monkeypatch.setattr(win, "monitors", lambda: mons)
+    monkeypatch.setattr(win, "monitor_rect", lambda h: mons[0])  # the active window is on screen 1
+    assert hands.view_rect() == mons[0]
+    r = hands.run("look_at_screen", {"which": "next"})
+    assert r["ok"] and "screen 2 of 2" in r["result"] and hands.view_rect() == mons[1]
+    assert hands.run("look_at_screen", {"which": "1"})["ok"] and hands.view_rect() == mons[0]
+    assert not hands.run("look_at_screen", {"which": "5"})["ok"]  # only two monitors
+    hands.run("look_at_screen", {"which": "back"})
+    assert hands._screen is None and hands.view_rect() == mons[0]
+    hands.run("look_at_screen", {"which": "next"})
+    hands.reset()  # a new session forgets the pin
+    assert hands._screen is None
+
+
+def test_look_at_screen_with_one_monitor(rig, monkeypatch):
+    hands, _face, _done, _state = rig
+    monkeypatch.setattr(win, "monitors", lambda: [(0, 0, 1920, 1080)])
+    monkeypatch.setattr(win, "monitor_rect", lambda h: (0, 0, 1920, 1080))
+    assert "only one monitor" in hands.run("look_at_screen", {"which": "next"})["result"]

@@ -77,7 +77,8 @@ with the game. In full-screen games a double Esc only stops it while it is contr
 ## Good to know
 
 - It can't control apps running as administrator. Windows blocks that, and it will tell you.
-- It sees one monitor at a time: the one with the active window.
+- It sees one monitor at a time: the one with the active window. Ask it to "look at my other screen" to switch (handy
+  when a full-screen game holds the focus); "look at my active screen" switches back.
 - Settings and a log of every action are in `%APPDATA%\TemuSkydive`. The Gemini key is in Windows Credential Manager.
 - The Hebrew voice is licensed for non-commercial use only.
 
