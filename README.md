@@ -3,6 +3,11 @@
 A Windows take on OpenAI's Skydive. You talk or type, it looks at your screen, moves its own cursor and does the thing,
 and it answers out loud.
 
+It sits as a slim, neon-blue HUD bar in the centre of the screen with the status orb in the middle. When it speaks, a
+matching message window drops out from under the bar and grows with the reply (long answers scroll); it folds away again
+when the orb goes quiet. The orb's colour tracks what it's doing — grey asleep, blue listening, purple thinking, cyan
+speaking, orange acting or waiting for your OK.
+
 ## Start
 
 1. Double-click `Skydive.bat`. The first start installs everything it needs.

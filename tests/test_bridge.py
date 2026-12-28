@@ -151,6 +151,39 @@ def test_every_other_signal_is_delivered(panel):
     assert panel.state.text() == "Skydive is ready"
 
 
+def test_message_panel_expands_and_collapses(panel):
+    b = panel.bridge
+
+    def settle():  # the height change is animated once the window is shown, so let it finish
+        for _ in range(12):
+            panel.app.processEvents()
+            time.sleep(0.03)
+
+    b.status("off")
+    settle()
+    assert panel.msg.isHidden()  # idle: just the HUD bar, no message window
+
+    panel.brain = object()  # a session is running
+    b.status("listening")
+    b.caption("it", "Tomorrow in Haifa: light showers.", False)
+    settle()
+    assert not panel.msg.isHidden() and panel.it.text().startswith("Tomorrow")
+
+    b.ask("Send an email", "In: chat", "it is your Gmail", 30)
+    settle()
+    tall = panel.height()
+    assert not panel.review.isHidden()
+
+    b.ask_done()
+    settle()
+    assert panel.review.isHidden() and panel.height() < tall  # the card's space is reclaimed
+
+    panel.brain = None
+    b.ended()
+    settle()
+    assert panel.msg.isHidden()  # collapses back to the bar
+
+
 def test_connected_apps_window(panel, monkeypatch):
     monkeypatch.setattr(config, "get_api_key", lambda service="gemini": "k")
     link = apps.Apps()

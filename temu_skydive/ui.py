@@ -1,4 +1,4 @@
-"""The panel at the top of the screen, the assistant's own cursor, on-screen marks and settings."""
+"""The HUD bar at the centre of the screen, the assistant's own cursor, on-screen marks and settings."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )  # fmt: skip
 
 from . import __version__, apps, config, update, win
@@ -30,6 +30,9 @@ from .wake import usable
 INK, SOFT, SKY, PAPER, ORANGE = "#12263a", "#587086", "#2b8ae2", "#f8fbfe", "#ea580c"
 VIOLET, CYAN = "#7b5cff", "#15c6d4"
 EDGE, TXT, TXT2 = "#2b3342", "#eef2f8", "#9fabbd"
+NEON, NEON2, NEON_DK = "#35d6ff", "#a9f0ff", "#0c88b4"  # the electric-blue HUD outline, from bright to dim
+GLOW = 16  # a transparent margin around the bar so the neon glow is not clipped
+MAXMSG = 220  # the message panel grows with the reply, then scrolls once it passes this
 # The orb's colour for each state. A second, lighter tint gives it depth.
 ORB = {
     "off": (SOFT, "#9fb4c6"), "asleep": (SOFT, "#9fb4c6"), "connecting": (SKY, "#7ac0ff"),
@@ -52,27 +55,37 @@ STATES = {
     "asking": "Waiting for your OK",
 }
 STYLE = f"""
-#card {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #1b2334, stop:0.55 #10141e, stop:1 #080b11);
-  border: 1px solid {EDGE}; border-radius: 30px; }}
-QLabel {{ color: {TXT}; }}
-#state {{ font-weight: 700; font-size: 11pt; letter-spacing: 0.3px; color: {TXT}; }}
+#bar {{ background: transparent; }}
+#panel {{ background: rgba(5,9,15,0.85); border: 1px solid {NEON_DK};
+  border-top: none; border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }}
+QLabel {{ color: {TXT}; background: transparent; }}
+#state {{ color: {NEON2}; font-weight: 700; font-size: 8.5pt; letter-spacing: 1.5px; }}
 #you {{ color: {TXT2}; }}
+#it {{ color: #ffffff; }}
 #problem {{ color: #ff9f7a; }}
-QLineEdit#ask {{ background: #19202e; color: {TXT}; border: 1px solid #2b3342; border-radius: 14px;
-  padding: 9px 14px; selection-background-color: {SKY}; }}
-QLineEdit#ask:focus {{ border-color: {SKY}; background: #202a3c; }}
-QToolButton {{ border: none; border-radius: 11px; color: {TXT}; padding: 7px;
-  font-family: "Segoe Fluent Icons","Segoe MDL2 Assets"; font-size: 16px; }}
-QToolButton:hover {{ background: rgba(255,255,255,0.10); }}
-QToolButton:focus {{ border: 1px solid {SKY}; }}
-QToolButton:checked {{ color: #ffb37a; background: rgba(234,88,12,0.24); }}
-#review {{ background: rgba(234,88,12,0.13); border: 1px solid #7c451f; border-radius: 18px; }}
+QScrollArea {{ background: transparent; border: none; }}
+#scrollbody {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 7px; margin: 1px; }}
+QScrollBar::handle:vertical {{ background: {NEON_DK}; border-radius: 3px; min-height: 26px; }}
+QScrollBar::handle:vertical:hover {{ background: {NEON}; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+QLineEdit#ask {{ background: rgba(255,255,255,0.05); color: {TXT}; border: 1px solid {NEON_DK};
+  border-radius: 12px; padding: 8px 13px; selection-background-color: {NEON}; }}
+QLineEdit#ask:focus {{ border-color: {NEON}; background: rgba(53,214,255,0.08); }}
+QToolButton {{ border: none; border-radius: 10px; color: {NEON2}; padding: 6px;
+  font-family: "Segoe Fluent Icons","Segoe MDL2 Assets"; font-size: 15px; background: transparent; }}
+QToolButton:hover {{ background: rgba(53,214,255,0.18); }}
+QToolButton:focus {{ border: 1px solid {NEON}; }}
+QToolButton:checked {{ color: #ffb37a; background: rgba(234,88,12,0.26); }}
+#review {{ background: rgba(234,88,12,0.12); border: 1px solid #7c451f; border-radius: 14px; }}
 #review QLabel {{ color: #ffdcc6; }}
 #reviewTitle {{ font-weight: 700; color: #ffe9da; }}
-QPushButton {{ border-radius: 13px; padding: 8px 17px; font-weight: 600; color: {TXT}; background: #253044; border: none; }}
-QPushButton:hover {{ background: #2e3b53; }}
-QPushButton:focus {{ border: 2px solid {SKY}; }}
-QPushButton#go {{ background: {ORANGE}; color: white; }}
+QPushButton {{ border-radius: 11px; padding: 7px 15px; font-weight: 600; color: {TXT};
+  background: rgba(53,214,255,0.12); border: 1px solid {NEON_DK}; }}
+QPushButton:hover {{ background: rgba(53,214,255,0.22); }}
+QPushButton:focus {{ border: 1px solid {NEON}; }}
+QPushButton#go {{ background: {ORANGE}; color: white; border: none; }}
 QPushButton#go:hover {{ background: #c94a08; }}
 """
 
@@ -302,6 +315,64 @@ class Orb(QWidget):
         p.drawEllipse(c + QPointF(-r * 0.30, -r * 0.36), r * 0.46, r * 0.40)
 
 
+def hud_path(r: QRectF, pod: QRectF) -> QPainterPath:
+    """A long, symmetric sci-fi bar: a flat top across the side rails, with a lowered
+    central section (the pod) that wraps around `pod`. Every corner is angled."""
+    k = 11  # the chamfer that gives each corner its angled, futuristic cut
+    cx = r.center().x()
+    rail = r.top() + r.height() * 0.46  # the side rails stop here; the pod drops below
+    half = max(pod.width() / 2 + 22, 60)
+    top, bot, left, right = r.top(), r.bottom(), r.left(), r.right()
+    pts = [
+        (left + k, top), (right - k, top), (right, top + k), (right, rail - k), (right - k, rail),
+        (cx + half + k, rail), (cx + half, rail + k), (cx + half, bot - k), (cx + half - k, bot),
+        (cx - half + k, bot), (cx - half, bot - k), (cx - half, rail + k), (cx - half - k, rail),
+        (left + k, rail), (left, rail - k), (left, top + k),
+    ]  # fmt: skip
+    path = QPainterPath(QPointF(*pts[0]))
+    for x, y in pts[1:]:
+        path.lineTo(x, y)
+    path.closeSubpath()
+    return path
+
+
+class HudBar(QFrame):
+    """The futuristic bar. It paints a black, neon-outlined console behind its controls,
+    with a lowered pod drawn around whatever widget is handed to `center_of`."""
+
+    def __init__(self) -> None:
+        super().__init__(objectName="bar")
+        self.center_of: QWidget | None = None
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(GLOW, GLOW, -GLOW, -1)
+        if self.center_of is not None:
+            g = self.center_of.geometry()
+            pod = QRectF(g.left(), g.top(), g.width(), g.height())
+        else:
+            pod = QRectF(r.center().x() - 60, 0, 120, 0)
+        path = hud_path(r, pod)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 240))  # a near-pure black fill
+        p.drawPath(path)
+        # The neon edge, built up from a wide soft glow to a crisp line.
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for width, alpha in ((11, 26), (7, 55), (4, 95)):
+            p.setPen(QPen(tint(NEON, alpha), width))
+            p.drawPath(path)
+        p.setPen(QPen(QColor(NEON), 1.4))
+        p.drawPath(path)
+        # A soft reflection down the top rail.
+        sheen = QLinearGradient(0, r.top(), 0, r.top() + r.height() * 0.42)
+        sheen.setColorAt(0.0, tint(NEON2, 42))
+        sheen.setColorAt(1.0, tint(NEON2, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sheen)
+        p.drawPath(path)
+
+
 class Bridge(QObject):
     """Turns calls from worker threads into Qt signals. Implements both UI and Face."""
 
@@ -358,12 +429,14 @@ class Panel(QWidget):
         self._deadline = 0.0
         self._news = ""  # "", offer, staging, updating, countdown, done
         self._left = 0
+        self._msgshown = False  # whether the drop-down message panel should be open
+        self._top = 0  # the bar's fixed top, so it stays centred while the panel grows below it
         self.setWindowTitle(config.APP)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setStyleSheet(STYLE)
         self.setFont(QFont("Segoe UI", 10))
-        self.setFixedWidth(480)
+        self.setFixedWidth(560)
         self._build()
         self.cursor_ = Cursor()
         self.marks: list[Mark] = []
@@ -401,17 +474,9 @@ class Panel(QWidget):
         return label
 
     def _build(self) -> None:
-        card = QFrame(objectName="card")
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(card)
-        col = QVBoxLayout(card)
-        col.setContentsMargins(14, 10, 14, 13)
-        col.setSpacing(7)
-        top = QHBoxLayout()
-        top.setSpacing(4)
+        # The controls, reused from the old panel so nothing about the behaviour changes.
         self.glyph = Orb()
-        self.state = QLabel(objectName="state")
+        self.state = QLabel(objectName="state", alignment=Qt.AlignmentFlag.AlignCenter)
         self.start = QPushButton("Start", objectName="go", clicked=self.toggle)
         self.mic = self._button("\ue720", "Mute microphone", self._mute, True)
         self.voice = self._button("\ue767", "Turn voice off", self._speak, True)
@@ -419,14 +484,55 @@ class Panel(QWidget):
         self.halt = self._button("\ue71a", "Stop (Esc twice)", self.stop)
         self.gear = self._button("\ue713", "Settings", self.open_settings)
         self.close_ = self._button("\ue711", "Hide", self._dismiss)
-        top.addWidget(self.glyph)
-        top.addWidget(self.state, 1)
-        for b in (self.start, self.mic, self.voice, self.halt, self.gear, self.close_):
-            top.addWidget(b)
-        col.addLayout(top)
         self.you, self.it, self.trouble = self._label("you"), self._label("it"), self._label("problem")
+
+        # The HUD bar: orb dead-centre in the lowered pod, controls on the side rails.
+        self.bar = HudBar()
+        bar = QHBoxLayout(self.bar)
+        bar.setContentsMargins(GLOW + 18, GLOW + 3, GLOW + 18, 3)
+        bar.setSpacing(6)
+        left = QWidget()
+        ll = QHBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(4)
+        for b in (self.mic, self.voice):
+            ll.addWidget(b)
+        ll.addStretch(1)
+        centre = QWidget()
+        cc = QVBoxLayout(centre)
+        cc.setContentsMargins(0, 0, 0, 0)
+        cc.setSpacing(1)
+        cc.addWidget(self.glyph, 0, Qt.AlignmentFlag.AlignHCenter)
+        cc.addWidget(self.state, 0, Qt.AlignmentFlag.AlignHCenter)
+        right = QWidget()
+        rr = QHBoxLayout(right)
+        rr.setContentsMargins(0, 0, 0, 0)
+        rr.setSpacing(4)
+        rr.addStretch(1)
+        for b in (self.start, self.halt, self.gear, self.close_):
+            rr.addWidget(b)
+        bar.addWidget(left, 1, Qt.AlignmentFlag.AlignTop)
+        bar.addWidget(centre, 0, Qt.AlignmentFlag.AlignBottom)
+        bar.addWidget(right, 1, Qt.AlignmentFlag.AlignTop)
+        self.bar.center_of = centre
+
+        # The message window that drops out from under the bar when there is something to show.
+        self.msg = QFrame(objectName="panel")
+        mcol = QVBoxLayout(self.msg)
+        mcol.setContentsMargins(18, 12, 18, 14)
+        mcol.setSpacing(8)
+        self.scroll = QScrollArea(widgetResizable=False)  # we size the inner widget ourselves, so text never squashes
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.cap = QWidget(objectName="scrollbody")
+        capcol = QVBoxLayout(self.cap)
+        capcol.setContentsMargins(0, 0, 0, 0)
+        capcol.setSpacing(4)
         for label in (self.you, self.it, self.trouble):
-            col.addWidget(label)
+            capcol.addWidget(label)
+        capcol.addStretch(1)
+        self.scroll.setWidget(self.cap)
+        mcol.addWidget(self.scroll)
         self.news = QFrame()
         line = QHBoxLayout(self.news)
         line.setContentsMargins(0, 0, 0, 0)
@@ -435,7 +541,7 @@ class Panel(QWidget):
         line.addWidget(self.news_text, 1)
         line.addWidget(self.news_go)
         self.news.hide()
-        col.addWidget(self.news)
+        mcol.addWidget(self.news)
         self.review = QFrame(objectName="review")
         box = QVBoxLayout(self.review)
         self.r_title = QLabel(objectName="reviewTitle", wordWrap=True, textFormat=Qt.TextFormat.PlainText)
@@ -451,27 +557,80 @@ class Panel(QWidget):
         box.addWidget(self.r_detail)
         box.addLayout(row)
         self.review.hide()
-        col.addWidget(self.review)
+        mcol.addWidget(self.review)
         self.input = QLineEdit(objectName="ask", placeholderText="Tell me what to do, or just talk")
         self.input.returnPressed.connect(self._send)
-        col.addWidget(self.input)
+        mcol.addWidget(self.input)
+        self.msg.hide()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self.bar)
+        row2 = QWidget()
+        pr = QHBoxLayout(row2)
+        pr.setContentsMargins(GLOW, 0, GLOW, GLOW)  # keep the panel edges flush with the bar's rails
+        pr.addWidget(self.msg)
+        self.panelrow = row2
+        outer.addWidget(row2)
+
         self._count = QTimer(self, interval=250)
         self._count.timeout.connect(self._tick)
         self._clock = QTimer(self, interval=1000)
         self._clock.timeout.connect(self._countdown)
-        self._morph = QVariantAnimation(self, duration=180, easingCurve=QEasingCurve.Type.OutCubic)
+        self._morph = QVariantAnimation(self, duration=200, easingCurve=QEasingCurve.Type.OutCubic)
         self._morph.valueChanged.connect(lambda h: self.resize(self.width(), int(h)))
 
     # --- window ---
 
     def _place(self) -> None:
-        area = QGuiApplication.primaryScreen().availableGeometry()
+        """Centre the collapsed bar on the screen. The panel then grows downward from here,
+        so the bar itself stays at the centre."""
+        self.msg.hide()
+        self.layout().activate()
         self.adjustSize()
-        self.move(area.center().x() - self.width() // 2, area.top() + 10)
+        area = QGuiApplication.primaryScreen().availableGeometry()
+        self._top = area.center().y() - self.height() // 2
+        self.move(area.center().x() - self.width() // 2, self._top)
+
+    def _want_panel(self) -> bool:
+        return (
+            self.brain is not None or not self.review.isHidden() or not self.news.isHidden() or self._msgshown
+        )
+
+    def _size_msg(self) -> None:
+        """Size the caption area to the text: short reply, short panel; long reply, it scrolls.
+        The inner widget is sized by hand to the wrapped text, so lines never overlap."""
+        shown = any(not label.isHidden() and label.text() for label in (self.you, self.it, self.trouble))
+        inner = self.width() - 2 * GLOW - 36  # the panel's content width, inside both margins
+        lay = self.cap.layout()
+        if not shown:
+            self.cap.resize(inner, 0)
+            self.scroll.setVisible(False)
+            self.scroll.setFixedHeight(0)
+            return
+        bar = 9 if lay.totalHeightForWidth(inner) > MAXMSG else 0  # a scrollbar steals some width
+        width = inner - bar
+        need = lay.totalHeightForWidth(width)
+        self.cap.resize(width, need)
+        self.scroll.setVisible(True)
+        self.scroll.setFixedHeight(min(need + 2, MAXMSG))
 
     def _fit(self) -> None:
-        self.layout().activate()
-        target = self.layout().totalHeightForWidth(self.width())
+        self.msg.setVisible(self._want_panel())
+        self._size_msg()
+        # Recompute the whole layout chain now, innermost first. A widget hidden this instant (the
+        # review card) only drops out of each sizeHint once its layout is recomputed; without this the
+        # nested wrappers stay stale within the call and the panel never shrinks back.
+        chain = (self.msg.layout(), self.panelrow.layout(), self.layout())
+        for lay in chain:
+            lay.invalidate()
+        for lay in chain:
+            lay.activate()
+        # sizeHint, not totalHeightForWidth: the captions live in a scroll area, which hides their
+        # height-for-width from the outer layout (it would return -1 and the panel would never shrink).
+        target = self.sizeHint().height()
+        self.move(self.x(), self._top)  # keep the bar anchored while the height changes
         if abs(target - self.height()) <= 8 or not self.isVisible():
             self._morph.stop()
             self.resize(self.width(), target)
@@ -487,6 +646,7 @@ class Panel(QWidget):
     def mouseMoveEvent(self, e) -> None:
         if self._drag is not None:
             self.move(e.globalPosition().toPoint() - self._drag)
+            self._top = self.y()  # remember where it was dragged, so the panel still grows downward
 
     def mouseReleaseEvent(self, _e) -> None:
         self._drag = None
@@ -506,6 +666,7 @@ class Panel(QWidget):
         self.begin()
 
     def begin(self) -> None:
+        self._msgshown = False
         for label in (self.you, self.it, self.trouble):
             label.hide()
         self._fit()
@@ -562,7 +723,7 @@ class Panel(QWidget):
     # --- signals from the brain ---
 
     def _status(self, state: str) -> None:
-        if self.review.isVisible() and state != "off":
+        if not self.review.isHidden() and state != "off":
             state = "asking"
         running = state != "off"
         self.glyph.set_state(state)
@@ -574,6 +735,7 @@ class Panel(QWidget):
         self.start.setVisible(not running)
         for b in (self.mic, self.voice, self.halt):
             b.setVisible(running)
+        self._fit()  # open the panel while a session runs, collapse it to the bare bar when off
 
     def _caption(self, who: str, text: str, append: bool) -> None:
         label = self.you if who == "you" else self.it
@@ -587,11 +749,13 @@ class Panel(QWidget):
         rtl = any("\u0590" <= c <= "\u06ff" for c in shown)
         label.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
         label.show()
+        self._msgshown = True
         self._fit()
 
     def _problem(self, text: str) -> None:
         self.trouble.setText(text)
         self.trouble.show()
+        self._msgshown = True
         self.show()
         self._fit()
 
@@ -600,6 +764,7 @@ class Panel(QWidget):
 
     def _ended(self) -> None:
         self.brain = None
+        self._msgshown = False  # collapse the message panel back into the bar
         self._ask_done()
         self._status("off")
 
