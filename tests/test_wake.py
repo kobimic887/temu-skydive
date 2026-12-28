@@ -1,6 +1,7 @@
 """Sleep and wake logic, with a fake detector."""
 
 import asyncio
+import time
 
 import pytest
 
@@ -76,9 +77,15 @@ def test_it_stays_awake_while_it_matters(brain, why):
     assert not brain.asleep
 
 
-def test_a_chatty_room_cannot_keep_it_awake(brain):
-    brain._woke -= 1000
-    brain._until = 0
+def test_a_long_sentence_is_never_cut_off(brain):
+    brain._woke = time.monotonic() - 20  # woken 20s ago and still talking
+    for _ in range(5):
+        brain.hearing()
+    assert brain._awake()  # the old 25s cap would have let it doze here
+
+
+def test_a_chatty_room_eventually_sleeps(brain):
+    brain._woke = time.monotonic() - 1000  # woke long ago, nothing ever came of it
     brain.hearing()
     asyncio.run(doze(brain))
     assert brain.asleep

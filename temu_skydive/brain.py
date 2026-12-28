@@ -98,6 +98,7 @@ class Brain(threading.Thread):
         self.asleep = False
         self.just_woke = False
         self.followups = 0  # requests since the name was last said
+        self._voice_until = 0.0  # it is hearing speech right now, so don't doze
 
     # --- from the UI thread ---
 
@@ -140,24 +141,32 @@ class Brain(threading.Thread):
         if state in ("thinking", "acting", "searching", "speaking"):
             self._until = time.monotonic() + 8  # time for a follow-up without the name
             self._woke = time.monotonic()
+            self.followups = 0  # it is engaging, so this is a real conversation, not a noisy room
         if state == "listening" and self.asleep:
             state = "asleep"
         self.ui.status(state)
 
     def hearing(self) -> None:
-        """The user is still talking. Capped, or a chatty room would keep it awake forever."""
-        if not self.asleep and time.monotonic() - self._woke < 25:
-            self._until = max(self._until, time.monotonic() + 4)
+        """Speech is arriving right now. Stay awake so a long sentence is never cut off mid-word."""
+        if not self.asleep:
+            now = time.monotonic()
+            self._voice_until = now + 2.0
+            self._until = max(self._until, now + 6)
 
     def _awake(self) -> bool:
         now = time.monotonic()
+        live = self.hands.asking or self.hands.wants_yes or self.audio.talking
+        # It woke, but three minutes have passed with nothing coming of it: a TV or a chatty room, not a request.
+        if now - self._woke > 180 and not live:
+            return False
         busy = self._doing in ("thinking", "acting", "searching") and now - self._doing_since < 60
-        return now < self._until or busy or self.hands.asking or self.hands.wants_yes or self.audio.talking
+        return now < self._voice_until or now < self._until or busy or live
 
     def wake_up(self, listen: bool = True) -> None:
         was, self.asleep = self.asleep, False
         self.followups = 0
-        self._woke, self._until = time.monotonic(), time.monotonic() + 8
+        self._woke = self._voice_until = time.monotonic()
+        self._until = time.monotonic() + 8
         if not was:
             return
         self.just_woke = True

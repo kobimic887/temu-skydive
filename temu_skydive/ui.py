@@ -11,7 +11,10 @@ import webbrowser
 import winsound
 
 from PySide6.QtCore import QEasingCurve, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QAction, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QLinearGradient, QPainter,
+    QPainterPath, QPen, QPixmap, QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit,
     QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
@@ -25,6 +28,13 @@ from .voices import windows_voice
 from .wake import usable
 
 INK, SOFT, SKY, PAPER, ORANGE = "#12263a", "#587086", "#2b8ae2", "#f8fbfe", "#ea580c"
+VIOLET, CYAN = "#7b5cff", "#15c6d4"
+# The orb's colour for each state. A second, lighter tint gives it depth.
+ORB = {
+    "off": (SOFT, "#9fb4c6"), "asleep": (SOFT, "#9fb4c6"), "connecting": (SKY, "#7ac0ff"),
+    "listening": (SKY, "#7ac0ff"), "thinking": (VIOLET, "#b4a5ff"), "searching": (VIOLET, "#b4a5ff"),
+    "speaking": (CYAN, "#8fe9f2"), "acting": (ORANGE, "#ffb37a"), "asking": (ORANGE, "#ffb37a"),
+}
 TOPMOST = (
     Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
     | Qt.WindowType.NoDropShadowWindowHint
@@ -41,9 +51,10 @@ STATES = {
     "asking": "Waiting for your OK",
 }
 STYLE = f"""
-#card {{ background: {PAPER}; border: 1px solid #c9dbea; border-radius: 20px; }}
+#card {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #ffffff, stop:1 #eef5fc);
+  border: 1px solid #cfe0ef; border-radius: 22px; }}
 QLabel {{ color: {INK}; }}
-#state {{ font-weight: 600; }}
+#state {{ font-weight: 700; font-size: 11pt; letter-spacing: 0.2px; }}
 #you {{ color: {SOFT}; }}
 #problem {{ color: #a33205; }}
 QLineEdit#ask {{ background: #e8f1f9; color: {INK}; border: 1px solid transparent; border-radius: 10px;
@@ -201,33 +212,93 @@ class Mark(Ghost):
         p.drawText(box, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.note)
 
 
-class Glyph(QWidget):
-    """Shows the state at a glance: packed when off, opening with your voice, swaying while it works."""
+def tint(color, alpha: int) -> QColor:
+    c = QColor(color)
+    c.setAlpha(alpha)
+    return c
+
+
+class Orb(QWidget):
+    """A Siri-style bubble. It breathes, swells with your voice, and ripples while it talks."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedSize(44, 44)
-        self.state, self.level, self._shown = "off", 0.0, 0.3
-        self._timer = QTimer(self, interval=33)
+        self.setFixedSize(54, 54)
+        self.state, self.level, self._shown = "off", 0.0, 0.0
+        self._timer = QTimer(self, interval=30)
         self._timer.timeout.connect(self._tick)
 
     def set_state(self, state: str) -> None:
         self.state = state
         self._timer.stop() if state == "off" else self._timer.start()
         if state == "off":
-            self._shown = 0.3
+            self._shown = 0.0
         self.update()
 
     def _tick(self) -> None:
-        goal = 0.3 if self.state == "asleep" else 0.62 + 0.38 * min(1, self.level * 1.6) if self.state == "listening" else 0.95
-        self._shown += (goal - self._shown) * 0.25
+        if self.state == "asleep":
+            goal = 0.08
+        elif self.state == "listening":
+            goal = 0.30 + 0.70 * min(1.0, self.level * 1.7)  # grows with your voice
+        elif self.state == "speaking":
+            goal = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(time.monotonic() * 7.5))  # pulses as it talks
+        else:
+            goal = 0.6
+        self._shown += (goal - self._shown) * 0.22
         self.update()
 
+    def _blob(self, c: QPointF, r: float, amp: float, t: float) -> QPainterPath:
+        """A near-circle whose edge wobbles a little, so it looks alive rather than drawn."""
+        path = QPainterPath()
+        for i in range(49):
+            a = i / 48 * 2 * math.pi
+            rr = r * (1 + amp * (0.6 * math.sin(3 * a + t * 1.3) + 0.4 * math.sin(2 * a - t * 0.9)))
+            pt = c + QPointF(rr * math.cos(a), rr * math.sin(a))
+            path.lineTo(pt) if i else path.moveTo(pt)
+        path.closeSubpath()
+        return path
+
     def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        edge = min(self.width(), self.height()) / 2
+        main, light = (QColor(x) for x in ORB.get(self.state, (SKY, "#7ac0ff")))
+        t = time.monotonic()
         busy = self.state in ("thinking", "acting", "searching", "speaking", "connecting")
-        sway = 9 * math.sin(time.monotonic() * 3.2) if busy else 0
-        color = {"off": SOFT, "asleep": SOFT, "acting": ORANGE, "asking": ORANGE}.get(self.state, SKY)
-        draw_chute(QPainter(self), QRectF(4, 3, 36, 38), color, sway, self._shown)
+        r = edge * (0.40 + 0.34 * self._shown)  # the orb swells with your voice and while it talks
+
+        # Soft glow halo behind it.
+        halo = QRadialGradient(c, edge)
+        for stop, alpha in ((0.0, 150), (0.55, 55), (1.0, 0)):
+            halo.setColorAt(stop, tint(main, alpha))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(halo)
+        p.drawEllipse(c, edge, edge)
+
+        # Ripples spreading outward while it listens or speaks.
+        if self.state in ("listening", "speaking"):
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for k in (0, 1):
+                phase = (t * 0.9 + k * 0.5) % 1.0
+                p.setPen(QPen(tint(light, int(90 * (1 - phase))), 2))
+                reach = r + phase * (edge - r)
+                p.drawEllipse(c, reach, reach)
+
+        # The bubble: a softly wobbling blob, lit from the top for a glassy look.
+        p.setPen(Qt.PenStyle.NoPen)
+        body = QLinearGradient(c.x(), c.y() - r, c.x(), c.y() + r)
+        body.setColorAt(0.0, light)
+        body.setColorAt(1.0, main)
+        p.setBrush(body)
+        p.drawPath(self._blob(c, r, 0.11 if busy else 0.05, t))
+
+        # A bright highlight, up and to the left, so it reads as a sphere.
+        spec = QRadialGradient(c + QPointF(-r * 0.32, -r * 0.40), r * 0.9)
+        spec.setColorAt(0.0, tint("white", 200))
+        spec.setColorAt(1.0, tint("white", 0))
+        p.setBrush(spec)
+        p.drawEllipse(c + QPointF(-r * 0.30, -r * 0.36), r * 0.46, r * 0.40)
 
 
 class Bridge(QObject):
@@ -338,7 +409,7 @@ class Panel(QWidget):
         col.setSpacing(7)
         top = QHBoxLayout()
         top.setSpacing(4)
-        self.glyph = Glyph()
+        self.glyph = Orb()
         self.state = QLabel(objectName="state")
         self.start = QPushButton("Start", objectName="go", clicked=self.toggle)
         self.mic = self._button("\ue720", "Mute microphone", self._mute, True)
