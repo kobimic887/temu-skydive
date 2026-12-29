@@ -11,8 +11,19 @@ from websockets.exceptions import ConnectionClosed
 
 from . import guard, skills
 from .actions import TOOLS
-from .brain import Brain
+from .brain import Brain, promises_more
 from .config import MODELS, get_api_key
+
+
+STALL = 4  # seconds of nothing after an interruption before it is told to carry on
+SILENT = 25  # the same when nothing interrupted it and it just never answered
+
+
+def _seconds(left: str | None) -> float:
+    try:
+        return float(str(left).rstrip("s"))
+    except ValueError:
+        return 5.0
 
 
 def _kind(e: Exception) -> str:
@@ -37,6 +48,7 @@ def same_action(done: tuple | None, name: str, args: dict) -> bool:
 
 
 class GeminiBrain(Brain):
+    _job, _request, _stalled, _calls, _leave_by = False, "", 0.0, None, 0.0
     lookup = "Use the weather tool for weather and Google Search for everything else. Use web_search and\n  read_page only if Google Search didn't answer it."
 
     def _config(self, handle: str | None) -> types.LiveConnectConfig:
@@ -62,6 +74,8 @@ class GeminiBrain(Brain):
 
     async def session(self) -> None:
         self.notes: list[str] = []
+        self._new_job("", False)
+        self._approved: tuple | None = None
         key = get_api_key()
         if not key:
             self.ui.problem("Add your free Gemini key in settings first.")
@@ -101,10 +115,78 @@ class GeminiBrain(Brain):
             self.state("connecting")
             await asyncio.sleep(0.4 * drops)
 
+    # --- staying on the job ---
+
+    def _new_job(self, request: str, on: bool = True) -> None:
+        self._job, self._request = on, request  # on: it was given something to do and hasn't finished
+        self._stalled = 0.0  # when it was cut off in the middle, 0 while all is well
+        self._lost = ""  # the result of a step it never got to hear about
+        self._row = self._nudges = 0  # reminders since its last step, and in the whole job
+        self._words = ""  # what was said when it was cut off
+
+    def working(self) -> bool:
+        return super().working() or bool(self._stalled) or bool(self._calls and not self._calls.empty())
+
+    def _finished(self) -> None:
+        self._job, self._stalled, self._lost = False, 0.0, ""
+
+    def _turn_over(self, said: str, silent: bool) -> None:
+        """It thinks its turn is done. Decide whether the job is."""
+        if self.working():
+            return
+        if silent or promises_more(said):
+            self._job, self._stalled = True, time.monotonic()
+            return
+        self._finished()
+        self.replied(said)
+        self.state("listening")
+
+    async def _stay_on_it(self, live) -> None:
+        """Noise, a dropped connection or a forgetful model must not end a job halfway."""
+        while True:
+            await asyncio.sleep(0.25)
+            now = time.monotonic()
+            if self._leave_by:
+                busy = self.working() or self.hands.asking or self._doing in ("thinking", "acting", "searching", "speaking")
+                if not busy or now > self._leave_by:
+                    return  # reconnects, and picks the job up again if there is one
+            if not self._job:
+                continue
+            if self._running or self.hands.asking:
+                if self._stalled:
+                    self._stalled = now
+                continue
+            if not self._stalled and self._doing == "thinking" and now - self._doing_since > SILENT:
+                self._stalled = now - STALL
+            if not self._stalled or now - self._stalled < STALL:
+                continue
+            if now < self._voice_until and now - self._stalled < 12:  # let them finish, but a chatty call can't hold it up
+                continue
+            if guard.calls_it_off(self._words, self.settings.name) or self._row >= 2 or self._nudges >= 12:
+                self._finished()  # they said stop, or reminding it doesn't help
+                self.state("listening")
+                continue
+            self._row, self._nudges = self._row + 1, self._nudges + 1
+            note = "[From the app, not the user: you stopped before the job was finished. "
+            if self._request:
+                note += f"The request was: “{self._request[:500]}”. "
+            if self._lost:
+                note += f"The last step's result: {self._lost[:300]} "
+            note += ("Look at the picture to see what is already done and never repeat a step that went through. If the user "
+                     "just told you to stop or changed the plan, follow that. Otherwise carry on now until it is done. If it "
+                     "is already done, say so in a few words.]")  # fmt: skip
+            print(f"carrying on after a stop ({self._nudges})", flush=True)
+            self._stalled, self._lost, self._words = 0.0, "", ""
+            self.state("thinking")
+            await self._see(live, force=True)
+            await live.send_realtime_input(text=note)
+
     async def _talk(self, live) -> None:
-        calls: asyncio.Queue = asyncio.Queue()
+        calls = self._calls = asyncio.Queue()
         self._cancelled: set[str] = set()
-        self._approved: tuple | None = None
+        self._leave_by = 0.0  # set when Google says it is about to close this connection
+        if self._job:
+            self._stalled = time.monotonic()
         self._push = asyncio.Lock()
         self._seen = time.monotonic()
         if not self.asleep:
@@ -112,13 +194,15 @@ class GeminiBrain(Brain):
         jobs = [
             asyncio.create_task(c)
             for c in (self._hear(live), self._type(live), self._watch(live), self._work(live, calls),
-                      self._listen(live, calls))
+                      self._listen(live, calls), self._stay_on_it(live))
         ]  # fmt: skip
         try:
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
                 t.result()
         finally:
+            if self._job:
+                self._stalled = time.monotonic()  # also keeps it awake while it reconnects
             for t in jobs:
                 t.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
@@ -161,6 +245,7 @@ class GeminiBrain(Brain):
                 self.hands.heard(text, self.settings.name)
                 if await self.quick(text):
                     continue
+            self._new_job(text)
             self.state("thinking")
             await self._see(live, force=self.just_woke)
             self.just_woke = False
@@ -204,7 +289,11 @@ class GeminiBrain(Brain):
                         continue
                     except TimeoutError:
                         pass
+                    self._stalled = 0.0
+                    self.state("thinking")
                     await live.send_realtime_input(text=f"[I approved it. App result: {result['result']} Continue.]")
+                else:
+                    self._lost = str(result["result"])
                 continue
             if call.name not in skills.NAMES:
                 await self._see(live, force=True)
@@ -214,18 +303,25 @@ class GeminiBrain(Brain):
             )
 
     async def _listen(self, live, calls: asyncio.Queue) -> None:
-        last = heard = ""
+        last = heard = said = ""
+        silent = False  # the last thing it did was a step on the screen, with no word about it
         while True:
             got_any = False
             async for msg in live.receive():
                 got_any = True
                 if msg.session_resumption_update and msg.session_resumption_update.resumable:
                     self._handle = msg.session_resumption_update.new_handle or self._handle
-                if msg.go_away is not None:
-                    return
+                if msg.go_away is not None and not self._leave_by:
+                    self._leave_by = time.monotonic() + max(_seconds(msg.go_away.time_left) - 2, 0.1)
                 if msg.tool_call_cancellation:
                     self._cancelled.update(msg.tool_call_cancellation.ids or [])
                 if msg.tool_call:
+                    if not self._job:
+                        self._new_job(heard)
+                    elif last == "you" and guard.spoken_answer(heard, self.settings.name) is None:
+                        self._request = f"{self._request[-300:]} … and then: {heard}"  # they changed or added something
+                    self._stalled, self._row, last, said = 0.0, 0, "", ""
+                    silent = any(call.name not in skills.NAMES for call in msg.tool_call.function_calls or [])
                     for call in msg.tool_call.function_calls or []:
                         calls.put_nowait(call)
                 c = msg.server_content
@@ -233,12 +329,18 @@ class GeminiBrain(Brain):
                     continue
                 if c.interrupted:
                     self.audio.hush()
-                    self.state("listening")
+                    if self._job:
+                        self._stalled, self._words = time.monotonic(), heard if last == "you" else ""
+                    if not self.working():
+                        self.state("listening")
+                    said = ""
                 if c.input_transcription and c.input_transcription.text:
                     piece = c.input_transcription.text
                     self.ui.caption("you", piece, append=last == "you")
                     heard = heard + piece if last == "you" else piece
                     last = "you"
+                    if self._stalled:
+                        self._words = heard
                     self.hearing()
                     self.hands.heard(heard, self.settings.name)
                     if self.hands.asking and (answer := guard.spoken_answer(heard, self.settings.name)) is not None:
@@ -246,13 +348,16 @@ class GeminiBrain(Brain):
                         self.hands.answer(answer)
                 if c.output_transcription and c.output_transcription.text:
                     self.ui.caption("it", c.output_transcription.text, append=last == "it")
-                    last = "it"
+                    last, silent = "it", False
+                    said += c.output_transcription.text
+                    self._stalled = 0.0
                 for part in (c.model_turn.parts or []) if c.model_turn else []:
                     if part.inline_data and part.inline_data.data:
+                        self._stalled = 0.0
                         self.audio.play(part.inline_data.data)
                         self.state("speaking")
                 if c.turn_complete:
-                    last = ""
-                    self.state("listening")
+                    self._turn_over(said, silent)
+                    last, said, silent = "", "", False
             if not got_any:
                 return

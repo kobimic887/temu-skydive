@@ -110,6 +110,12 @@ def without_name(text: str, name: str) -> str:
     return re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "", text, flags=re.I) if name else text
 
 
+def calls_it_off(text: str, name: str = "") -> bool:
+    """'Stop' or a bare 'no, wait'. Not 'no way, did you see that', which is somebody talking."""
+    text = without_name(text, name)
+    return bool(STOP.fullmatch(text) or (len(text.split()) <= 3 and re.fullmatch(rf"\W*(?:{_NO})(?:\W+(?:{_NO}|it|that|now|please|thanks))*\W*", text, re.I)))
+
+
 def spoken_answer(text: str, name: str = "") -> bool | None:
     """Only a clear yes counts as yes. 'Yes but change the text' is not one."""
     text = without_name(text, name)

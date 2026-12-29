@@ -18,7 +18,7 @@ import numpy as np
 from . import apps, guard, skills
 from .actions import TOOLS
 from .audio import MIC_RATE
-from .brain import Brain
+from .brain import Brain, promises_more
 from .voices import Mouth, download
 
 OLLAMA = "http://127.0.0.1:11434"
@@ -134,6 +134,10 @@ CLAIM = re.compile(
 )
 NUDGE = ("[From the app: you called no tool, so nothing has happened yet. If you said you would do something, call the tools "
          "for it now. If you can't, say so.]")  # fmt: skip
+
+
+CARRY_ON = ("[From the app: you stopped, but it looks unfinished. If there are steps left, do the next one now. If it is all "
+            "done, say so in a few words.]")  # fmt: skip
 
 
 def empty_claim(said: str) -> bool:
@@ -253,14 +257,37 @@ class LocalBrain(Brain):
             self.state("thinking")
             text = await asyncio.to_thread(self.ears.transcribe, audio)
             if len(re.sub(r"\W", "", text)) > 1:
+                if not self._for_me(text):
+                    print("heard talk that wasn't for it, carrying on", flush=True)
+                    self.state("thinking")
+                    continue
                 self.followups += 1
-                if self._wake and self.followups > 3 and not self.hands.asking and not self.hands.wants_yes:
+                if self._wake and self.followups > 3 and not self.working() and not self.hands.asking and not self.hands.wants_yes:
                     self._until = 0.0  # probably other people talking, so wait for the name again
                     self.state("listening")
                     continue
                 await self._begin(text)
             elif not self.turn or self.turn.done():
                 self.state("listening")
+
+    _called = 0.0  # when its name was last heard while awake
+
+    def _pass(self, chunk: bytes) -> None:
+        if self._wake and self._wake.hear(chunk):
+            self._called, self.followups = time.monotonic(), 0
+        super()._pass(chunk)
+
+    def working(self) -> bool:
+        turn = getattr(self, "turn", None)
+        return super().working() or bool(turn and not turn.done())
+
+    def _for_me(self, text: str) -> bool:
+        """In the middle of a job, talk in the room must not replace it. Its name, a stop, a yes or a no still get through."""
+        if not self._wake or self._gate or not self.working() or self.hands.asking or self.hands.wants_yes:
+            return True
+        name = self.settings.name
+        return (time.monotonic() - self._called < 15 or guard.without_name(text, name) != text
+                or guard.calls_it_off(text, name) or guard.voice_request(text, name) is not None)  # fmt: skip
 
     async def _type(self) -> None:
         while True:
@@ -299,6 +326,8 @@ class LocalBrain(Brain):
         speech: asyncio.Queue[str | None] = asyncio.Queue()
         speaker = asyncio.create_task(self._speak(speech))
         acted = nudged = False
+        reminded = 0
+        said = ""
         try:
             for _ in range(MAX_STEPS):
                 self.state("thinking")
@@ -308,6 +337,10 @@ class LocalBrain(Brain):
                     message["tool_calls"] = calls
                 self.history.append(message)
                 if not calls:
+                    if acted and reminded < 2 and (not said.strip() or promises_more(said)):
+                        reminded += 1
+                        self.history.append({"role": "system", "content": CARRY_ON})
+                        continue
                     if acted or not empty_claim(said):
                         break
                     if nudged:
@@ -327,6 +360,7 @@ class LocalBrain(Brain):
                 speech.put_nowait("I've taken a lot of steps without finishing, so I stopped. What should I do?")
             speech.put_nowait(None)
             await speaker
+            self.replied(said)
             self.state("listening")
         except httpx.HTTPError as e:
             self.ui.problem(f"Qwen stopped answering ({type(e).__name__}). Is Ollama still running?")

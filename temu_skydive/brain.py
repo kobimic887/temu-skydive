@@ -17,6 +17,21 @@ from .screen import Camera, Frame
 from .voices import windows_voice
 from .wake import Wake
 
+FOLLOW_UP, ANSWER = 10, 20  # seconds it listens without the name: after it is done, and after it asked something
+_DO = (r"(?:open|click|press|typ|search|look|find|check|try|play|send|scroll|select|pick|start|set|do|get|writ|add|turn|clos|"
+       r"switch|go(?:ing)? (?:to|back|ahead)|read|enter|fill|continu|download|pull)")  # fmt: skip
+_PROMISE = re.compile(
+    rf"\b(?:I'll|I will|let me|I'm going to|I am going to|(?:now|next),? I(?:'m| am)|I'm (?:now|still))\s+"
+    rf"(?:(?:now|just|then|quickly|first|also|go and)\s+)*{_DO}\w*|\b(?:one (?:moment|second|sec)|hold on)\b|"
+    rf"(?:^|\s)(?:אני (?:כבר )?(?:אפתח|אחפש|אבדוק|אלחץ|אשלח|אנסה|אמשיך)|תכף|רגע אחד)", re.I)  # fmt: skip
+
+
+def promises_more(said: str) -> bool:
+    """It ended on "now I'll open it", so it is not finished, whatever it thinks."""
+    last = [s for s in re.split(r"(?<=[.!?…])\s+", said.replace("’", "'").strip()) if s]
+    return bool(last) and not last[-1].endswith("?") and bool(_PROMISE.search(last[-1]))
+
+
 PROMPT = """You are {name}, a voice assistant that operates this Windows PC for the user in real time.
 You see their screen as pictures and you act with tools.
 
@@ -35,7 +50,7 @@ How to work:
   never disturb a game. To find and play a specific song, open_app the music app with background true and pick it there.
 - Prefer the quickest route: open_app, open_url, and shortcuts like ctrl+l, ctrl+t, ctrl+f before hunting with the mouse.
   To switch, minimize or close a window use manage_window; for an exact volume use set_volume.
-- Keep going until the whole request is done. The user can change the plan at any moment; follow the newest request.
+- Keep going until the whole request is done, without stopping to report. Never end on what you will do next: do it. The user can change the plan at any moment; follow the newest request.
 - If they ask how to do something or where something is, use point_out and explain instead of doing it for them.
 
 Questions (weather, news, prices, scores, facts):
@@ -105,6 +120,8 @@ class Brain(threading.Thread):
         self.asleep = False
         self.just_woke = False
         self.followups = 0  # requests since the name was last said
+        self._running = 0  # tools at work right now
+        self._linger = FOLLOW_UP
         self._voice_until = 0.0  # it is hearing speech right now, so don't doze
 
     # --- from the UI thread ---
@@ -146,7 +163,7 @@ class Brain(threading.Thread):
         """Every status change goes through here, because being busy keeps it awake."""
         self._doing, self._doing_since = state, time.monotonic()
         if state in ("thinking", "acting", "searching", "speaking"):
-            self._until = time.monotonic() + 8  # time for a follow-up without the name
+            self._until = time.monotonic() + self._linger  # time for a follow-up without the name
             self._woke = time.monotonic()
             self.followups = 0  # it is engaging, so this is a real conversation, not a noisy room
         if state == "listening" and self.asleep:
@@ -160,9 +177,21 @@ class Brain(threading.Thread):
             self._voice_until = now + 2.0
             self._until = max(self._until, now + 6)
 
+    def working(self) -> bool:
+        """In the middle of a job, even if nothing is moving this second."""
+        return self._running > 0 and time.monotonic() - self._doing_since < 180
+
+    def replied(self, said: str) -> None:
+        """It finished talking. A question gets more time for the answer."""
+        self._linger = ANSWER if said.rstrip().endswith("?") else FOLLOW_UP
+        self._until = max(self._until, time.monotonic() + self._linger)
+
+    def _live(self) -> bool:
+        return bool(self.hands.asking or self.hands.wants_yes or self.audio.talking or self.working())
+
     def _awake(self) -> bool:
         now = time.monotonic()
-        live = self.hands.asking or self.hands.wants_yes or self.audio.talking
+        live = self._live()
         # It woke, but three minutes have passed with nothing coming of it: a TV or a chatty room, not a request.
         if now - self._woke > 180 and not live:
             return False
@@ -173,7 +202,8 @@ class Brain(threading.Thread):
         was, self.asleep = self.asleep, False
         self.followups = 0
         self._woke = self._voice_until = time.monotonic()
-        self._until = time.monotonic() + 8
+        self._until = time.monotonic() + FOLLOW_UP
+        self._linger = FOLLOW_UP
         if not was:
             return
         self.just_woke = True
@@ -186,6 +216,10 @@ class Brain(threading.Thread):
     async def _doze(self) -> None:
         while True:
             await asyncio.sleep(0.25)
+            if self.audio and not self.asleep and self._live():
+                # The time to answer starts when it stops talking or working, not when it started.
+                self._woke = time.monotonic()
+                self._until = max(self._until, self._woke + self._linger)
             if self._wake and self.audio and not self.asleep and not self._awake():
                 self.asleep = True
                 for _ in range(25):  # a second of silence closes whatever was being said
@@ -359,7 +393,11 @@ class Brain(threading.Thread):
     async def act(self, name: str, args: dict) -> dict:
         self.state("searching" if name in skills.NAMES else "acting")
         started = time.monotonic()
-        result = await asyncio.to_thread(self.hands.run, name, args)
+        self._running += 1
+        try:
+            result = await asyncio.to_thread(self.hands.run, name, args)
+        finally:
+            self._running -= 1
         shown = "(private)" if name in apps.NAMES and result["ok"] else str(result["result"])[:160]
         print(f"[{name}] {time.monotonic() - started:.2f}s {shown}", flush=True)
         return result
