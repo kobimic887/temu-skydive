@@ -50,9 +50,6 @@ class FakeHands:
     def installed(self, name):
         return False
 
-    def go_on(self):
-        pass
-
 
 @pytest.fixture
 def panel():
@@ -266,7 +263,7 @@ def test_simple_typed_commands_skip_the_ai(panel):
     ran = []
     b.hands.installed = lambda name: False
     b.hands.run = lambda name, args: ran.append((name, args)) or {"ok": True, "result": "Pressed."}
-    assert asyncio.run(b.quick("turn it up")) and ran[0][0] == "press_keys"
+    assert asyncio.run(b.quick("turn it up")) and ran[0][0] == "set_volume"
     assert not asyncio.run(b.quick("write a poem"))
     b.hands.run = lambda name, args: {"ok": False, "result": "NOT done"}
     assert not asyncio.run(b.quick("turn it up"))  # it failed, so the AI gets to try

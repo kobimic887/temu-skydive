@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import io
+import struct
 from dataclasses import dataclass
 
 import mss
@@ -16,6 +18,7 @@ class Frame:
     top: int
     width: int
     height: int
+    hwnd: int = 0  # set if this is one window, seen even though others cover it
 
     def to_pixels(self, x: float, y: float) -> tuple[int, int]:
         """The models point in 0-1000 on both axes."""
@@ -30,6 +33,28 @@ class Frame:
         return round((px - self.left) * 1000 / self.width), round((py - self.top) * 1000 / self.height)
 
 
+def window_picture(hwnd: int, width: int, height: int) -> Image.Image | None:
+    """A window's own contents, whatever is in front of it. None if the app doesn't allow that."""
+    user, gdi, ptr = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32"), ctypes.c_void_p
+    user.GetDC.restype = gdi.CreateCompatibleDC.restype = gdi.CreateCompatibleBitmap.restype = gdi.SelectObject.restype = ptr
+    screen = ptr(user.GetDC(None))
+    dc, bitmap = ptr(gdi.CreateCompatibleDC(screen)), ptr(gdi.CreateCompatibleBitmap(screen, width, height))
+    try:
+        old = ptr(gdi.SelectObject(dc, bitmap))
+        done = user.PrintWindow(ptr(hwnd), dc, 2)
+        gdi.SelectObject(dc, old)
+        header = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
+        pixels = ctypes.create_string_buffer(width * height * 4)
+        if not done or not gdi.GetDIBits(dc, bitmap, 0, height, pixels, header, 0):
+            return None
+        img = Image.frombytes("RGB", (width, height), pixels.raw, "raw", "BGRX")
+        return img if max(high for _, high in img.getextrema()) > 8 else None  # all black: it refused
+    finally:
+        gdi.DeleteObject(bitmap)
+        gdi.DeleteDC(dc)
+        user.ReleaseDC(None, screen)
+
+
 class Camera:
     """Use from one thread at a time."""
 
@@ -37,12 +62,17 @@ class Camera:
         self._max = max_width
         self._last: Image.Image | None = None
 
-    def grab(self, rect: tuple[int, int, int, int]) -> tuple[Frame, bool]:
+    def grab(self, rect: tuple[int, int, int, int], hwnd: int = 0) -> tuple[Frame, bool]:
         """Returns the frame and whether it visibly differs from the previous one."""
         left, top, width, height = rect
-        with mss.mss() as sct:
-            shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
-        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        if hwnd:
+            img = window_picture(hwnd, width, height)
+            if img is None:
+                raise OSError("this window can't be seen while it is covered")
+        else:
+            with mss.mss() as sct:
+                shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+            img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         if img.width > self._max:
             img = img.resize((self._max, round(img.height * self._max / img.width)), Image.Resampling.LANCZOS)
         thumb = img.resize((192, 108), Image.Resampling.BOX).convert("L")
@@ -51,4 +81,4 @@ class Camera:
             self._last = thumb
         buf = io.BytesIO()
         img.save(buf, "JPEG", quality=78)
-        return Frame(buf.getvalue(), left, top, width, height), changed
+        return Frame(buf.getvalue(), left, top, width, height, hwnd), changed

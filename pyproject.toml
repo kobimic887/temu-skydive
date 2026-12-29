@@ -21,6 +21,10 @@ dependencies = [
     "sherpa-onnx>=1.12",
     "sentencepiece>=0.2",
     "psutil>=6",
+    "winrt-runtime>=3",
+    "winrt-Windows.Media.Control>=3",
+    "winrt-Windows.Foundation>=3",
+    "winrt-Windows.Foundation.Collections>=3",
 ]
 
 [project.optional-dependencies]

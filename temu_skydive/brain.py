@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Protocol
 
-from . import apps, owner, quick, skills
+from . import apps, owner, quick, skills, win
 from .actions import Hands
 from .audio import Audio
 from .config import Settings, get_api_key
@@ -29,7 +29,12 @@ How to work:
   that it worked before you go on. If it didn't, try another way. Use read_window when text is small or a click missed.
 - Coordinates go from 0 to 1000 on both axes of the latest picture: x=0 left, x=1000 right, y=0 top, y=1000 bottom.
 - You see one monitor at a time, the one with the active window. If the user asks about another screen, use look_at_screen.
+- The user can keep using the PC while you work. You press buttons and fill fields directly, without their mouse. If they
+  are busy in another window, the picture may show only the window you are working in; carry on there.
+- Do everything in the background that can be. Music and volume always go through the music and set_volume tools, which
+  never disturb a game. To find and play a specific song, open_app the music app with background true and pick it there.
 - Prefer the quickest route: open_app, open_url, and shortcuts like ctrl+l, ctrl+t, ctrl+f before hunting with the mouse.
+  To switch, minimize or close a window use manage_window; for an exact volume use set_volume.
 - Keep going until the whole request is done. The user can change the plan at any moment; follow the newest request.
 - If they ask how to do something or where something is, use point_out and explain instead of doing it for them.
 
@@ -344,8 +349,12 @@ class Brain(threading.Thread):
 
     def look(self) -> tuple[Frame, bool]:
         with self._cam_lock:
-            frame, changed = self.camera.grab(self.hands.view_rect())
-            return frame, changed
+            if hwnd := self.hands.covered_window():
+                try:
+                    return self.camera.grab(win.window_rect(hwnd), hwnd)
+                except (OSError, ValueError):
+                    pass  # fall back to what is on the monitor
+            return self.camera.grab(self.hands.view_rect())
 
     async def act(self, name: str, args: dict) -> dict:
         self.state("searching" if name in skills.NAMES else "acting")

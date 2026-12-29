@@ -16,8 +16,7 @@ acting or waiting for your OK.
 3. Press **Start** or **Ctrl+Shift+Space** and talk.
 
 Press **Ctrl+Alt+M** to mute or unmute the microphone, also in a game: a low beep means muted, a high one means on. Both
-shortcuts can be changed in Settings. Press **Esc twice** to stop everything, or just move the mouse to take over: it stops what it was doing on the screen until
-you ask for something again. Hiding the panel leaves the parachute in the tray.
+shortcuts can be changed in Settings. Press **Esc twice** to stop everything. Hiding the panel leaves the parachute in the tray.
 
 Turn on **Start with Windows** in Settings to have it launch at login.
 
@@ -73,8 +72,17 @@ apart, so anyone can say those.
 
 ## Instant commands
 
-"Louder", "next song", "pause the music" and "open Discord" are done at once without the AI when you type them, or say them
-with the Qwen brain. Speaking to Gemini, they go through Gemini as before.
+"Louder", "volume 40", "next song", "pause the music" and "open Discord" are done at once without the AI when you type them,
+or say them with the Qwen brain. Speaking to Gemini, they go through Gemini as before.
+
+## Using the PC together
+
+It presses buttons and fills in fields directly through Windows, so your mouse stays yours. Click over to another window and
+it carries on in its own one, even with yours in front. When something really needs the mouse or keyboard (some apps don't
+allow anything else), it waits until you pause, does it, and puts your pointer and window back.
+
+It can also switch, minimize and close windows, set an exact volume, and lock, sleep, restart or shut down the PC. The last
+three ask first.
 
 ## Gmail, Calendar and other apps
 
@@ -90,9 +98,10 @@ that it uses the WhatsApp app on your screen.
 
 ## While you play
 
-Ask for the weather, news or a price and it looks it up in the background and tells you, without touching the mouse or
-the active window. Volume and music keys work too. If a request does need the screen while a full-screen game is running,
-it asks first and only goes ahead on your own "yes". Pages that only work in a browser are read in a hidden one. Use the Gemini brain while gaming: Qwen shares the graphics card
+Music, volume, weather, news, mail and reminders all work in the background, without touching the game. "Pause", "next song"
+and "what's playing" work with Spotify, browsers and anything else that shows up in Windows' own media controls. If the app it
+needs is already open, it works in it behind the game. Starting a new app, or anything else that needs the screen, could pull you
+out of the game, so it asks first and only goes ahead on your own "yes". Pages that only work in a browser are read in a hidden one. Use the Gemini brain while gaming: Qwen shares the graphics card
 with the game. In full-screen games a double Esc only stops it while it is controlling the PC, since Esc is the menu key.
 
 ## Good to know
@@ -114,7 +123,7 @@ To publish an update, raise `__version__` in `temu_skydive/__init__.py`, commit,
 
 ## Credits
 
-The voice lock, instant commands and stopping when you take the mouse are ideas from
+The voice lock and instant commands are ideas from
 [Open Ultron](https://github.com/codeWithNitish01/OpenUltron) (Apache 2.0); the code here is our own. The voice lock uses
 the [WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34 model (CC BY 4.0) and
 [Silero VAD](https://github.com/snakers4/silero-vad) (MIT), downloaded when you first use it.

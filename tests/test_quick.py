@@ -3,15 +3,17 @@ import pytest
 from temu_skydive import quick
 
 
-@pytest.mark.parametrize("said,key", [
-    ("Turn it up", "volumeup"), ("Skydive, turn the volume down please.", "volumedown"), ("louder!", "volumeup"),
-    ("next song", "nexttrack"), ("skip this song", "nexttrack"), ("pause the music", "playpause"),
-    ("can you pause the music please", "playpause"), ("previous track", "prevtrack"), ("תגביר את הווליום", "volumeup"),
-    ("שיר הבא", "nexttrack"), ("תנמיך", "volumedown"),
+@pytest.mark.parametrize("said,tool,value", [
+    ("Turn it up", "set_volume", "+10"), ("Skydive, turn the volume down please.", "set_volume", "-10"),
+    ("louder!", "set_volume", "+10"), ("set the volume to 40%", "set_volume", "40"), ("volume 25", "set_volume", "25"),
+    ("next song", "music", "next"), ("skip this song", "music", "next"), ("pause the music", "music", "pause"),
+    ("can you stop the music please", "music", "pause"), ("resume the music", "music", "play"),
+    ("previous track", "music", "previous"), ("תגביר את הווליום", "set_volume", "+10"), ("שיר הבא", "music", "next"),
+    ("תנמיך", "set_volume", "-10"), ("תעצור את המוזיקה", "music", "pause"),
 ])  # fmt: skip
-def test_simple_commands(said, key):
-    tool, args, _ = quick.match(said, "Skydive", lambda n: False)
-    assert (tool, args["keys"]) == ("press_keys", key)
+def test_simple_commands(said, tool, value):
+    ran, args, _ = quick.match(said, "Skydive", lambda n: False)
+    assert (ran, *args.values()) == (tool, value)
 
 
 def test_opening_only_an_exact_app():

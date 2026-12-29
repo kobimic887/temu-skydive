@@ -21,9 +21,6 @@ class FakeFace:
         if self.reply is not None:
             threading.Timer(0.02, self.reply).start()
 
-    def covers(self, x, y):
-        return False
-
     def __getattr__(self, _name):
         return lambda *a: None
 
@@ -31,6 +28,7 @@ class FakeFace:
 class FakeReader:
     def __init__(self, items):
         self.items, self.focus = items, uia.NOTHING
+        self.direct, self.wrote, self.pressed, self.written = False, "yes", [], []
 
     def elements(self, hwnd, timeout=1):
         return self.items
@@ -41,6 +39,17 @@ class FakeReader:
     def focused(self):
         return self.focus
 
+    def press(self, hwnd, e, twice=False):
+        self.pressed.append(e.name)
+        return self.direct and e.kind == "button"
+
+    def write(self, hwnd, e, text, post=None):
+        self.written.append(text)
+        return self.wrote
+
+    def focus_on(self, hwnd, e):
+        return True
+
 
 @pytest.fixture
 def rig(monkeypatch, tmp_path):
@@ -50,7 +59,11 @@ def rig(monkeypatch, tmp_path):
     fake = {
         "foreground": lambda: state["hwnd"], "is_ours": lambda h: h == 1, "title_of": lambda h: state["title"],
         "process_of": lambda h: state["process"], "outranks_us": lambda h: state.get("admin", False),
-        "fullscreen": lambda h: state.get("game", False), "cursor_pos": lambda: (0, 0), "focus": lambda h: True,
+        "fullscreen": lambda h: state.get("game", False), "cursor_pos": lambda: (0, 0),
+        "focus": lambda h: bool(state.update(hwnd=h) or done.append(("focus", h)) or True), "user_idle": lambda: state.get("idle", 9),
+        "window_at": lambda x, y: state.get("under", state["hwnd"]), "usable": bool, "is_chromium": lambda h: False,
+        "switching": lambda: state.get("switching", False), "covered": lambda h: True,
+        "windows": lambda: state.get("windows", []), "show_behind": lambda h: done.append(("behind", h)),
         "move_to": lambda x, y: done.append(("move", x, y)), "click": lambda b, n: done.append(("click", b, n)),
         "press": lambda k: done.append(("press", tuple(k))), "type_unicode": lambda t: done.append(("type", t)),
         "wheel": lambda x, y: done.append(("wheel", x, y)), "drag": lambda *a: done.append(("drag", *a)),
@@ -59,16 +72,16 @@ def rig(monkeypatch, tmp_path):
         monkeypatch.setattr(win, k, v)
     monkeypatch.setattr(actions, "log_action", lambda *a: None)
     monkeypatch.setattr(actions, "APPROVAL_SECONDS", 0.3)
+    monkeypatch.setattr(actions, "LOADING_SECONDS", 0.3)
     monkeypatch.setattr(uia, "Reader", lambda: FakeReader([SEND, SEARCH]))
     face = FakeFace()
     hands = actions.Hands(face)
     hands.frame = Frame(b"", 0, 0, 1000, 1000)
-    hands._user_moved = -100
     return hands, face, done, state
 
 
 def acted(done):
-    return [d for d in done if d[0] != "move"]
+    return [d for d in done if d[0] not in ("move", "focus")]
 
 
 def test_harmless_click_snaps_to_the_real_control(rig):
@@ -159,9 +172,123 @@ def test_admin_windows_and_user_mouse_are_reported(rig):
     state["admin"] = True
     assert "administrator" in hands.run("click", {"target": "Search", "x": 200, "y": 120})["result"]
     state["admin"] = False
-    hands._user_moved = time.monotonic()
-    assert "mouse" in hands.run("click", {"target": "Search", "x": 200, "y": 120})["result"]
     assert not acted(done)
+
+
+def test_it_waits_for_a_pause_and_puts_the_pointer_back(rig):
+    hands, _, done, state = rig
+    state["idle"], hands._mouse_used = 0.0, time.monotonic()
+    threading.Timer(0.3, lambda: state.update(idle=1)).start()
+    began = time.monotonic()
+    assert hands.run("click", {"target": "Search", "x": 200, "y": 120})["ok"]
+    assert time.monotonic() - began > 0.3 and done[-1] == ("move", 0, 0)
+
+
+def test_buttons_are_pressed_without_the_mouse(rig):
+    hands, face, done, _ = rig
+    hands.reader.items, hands.reader.direct = [uia.Element("Play", "button", 500, 500, 600, 540)], True
+    play = {"target": "Play", "x": 550, "y": 520}
+    assert hands.run("click", play)["ok"] and hands.reader.pressed == ["Play"] and done == []
+    assert hands.run("click", play)["ok"]  # once more means it didn't work, so now with the mouse
+    assert hands.reader.pressed == ["Play"] and acted(done) == [("click", "left", 1)]
+
+
+def test_pressing_directly_still_asks_first(rig):
+    hands, face, done, _ = rig
+    hands.reader.direct = True
+    assert not hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    assert face.asked and not hands.reader.pressed
+    face.reply = lambda: hands.answer(True)
+    assert hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"] and hands.reader.pressed == ["Send"]
+
+
+@pytest.fixture
+def apart(rig):
+    """It works in window 77 and the user has clicked over to 88."""
+    hands, face, done, state = rig
+    hands.watch()
+    hands.run("scroll", {"direction": "down", "x": 500, "y": 700})
+    state.update(hwnd=88, switching=True)
+    hands.watch()
+    state["switching"] = False
+    hands.watch()
+    done.clear()
+    hands.frame = Frame(b"", 0, 0, 1000, 1000, 77)
+    return rig
+
+
+def test_it_stays_in_its_window_while_the_user_works_in_another(apart):
+    hands, _, done, state = apart
+    assert (hands.window, hands.user_window, hands.covered_window()) == (77, 88, 77)
+    assert hands.run("click", {"target": "Search", "x": 200, "y": 120})["ok"]
+    assert hands.run("type_text", {"text": "lofi"})["ok"]
+    assert hands.reader.written == ["lofi"] and done == [] and state["hwnd"] == 88
+
+
+def test_keys_borrow_the_keyboard_and_give_the_window_back(apart):
+    hands, _, done, state = apart
+    assert hands.run("press_keys", {"keys": "tab"})["ok"]
+    assert done == [("focus", 77), ("press", ("tab",)), ("focus", 88)] and state["hwnd"] == 88
+
+
+def test_unconfirmed_text_is_never_typed_twice(apart):
+    hands, _, done, _ = apart
+    hands.reader.wrote = "unsure"
+    hands.run("click", {"target": "Search", "x": 200, "y": 120})
+    assert not hands.run("type_text", {"text": "lofi"})["ok"] and done == []
+
+
+def test_a_password_field_is_refused_in_the_background_too(apart):
+    hands, _, done, _ = apart
+    hands.reader.items = [uia.Element("Password", "field", 100, 100, 400, 140, password=True)]
+    hands.run("click", {"target": "Password", "x": 200, "y": 120})
+    assert not hands.run("type_text", {"text": "x"})["ok"] and not hands.reader.written and done == []
+
+
+def test_an_old_picture_never_leads_to_a_click_in_the_users_window(apart):
+    hands, _, done, _ = apart
+    hands.frame = Frame(b"", 0, 0, 1000, 1000)  # taken before they put their window on top
+    for name, args in (("click", {"target": "Search", "x": 200, "y": 120}), ("scroll", {"direction": "up", "x": 5, "y": 5})):
+        assert "new picture" in hands.run(name, args)["result"]
+    assert done == []
+
+
+def test_a_new_request_is_about_what_the_user_looks_at(apart):
+    hands = apart[0]
+    hands._acted = time.monotonic() - 9
+    hands.heard("what is this")
+    assert hands.window == 88 and not hands.covered_window()
+
+
+def test_in_a_game_it_works_behind_it(rig):
+    hands, face, done, state = rig
+    state.update(game=True, windows=[(77, "Game"), (99, "Spotify Premium")])
+    hands._apps = {"Spotify": "s"}
+    assert "behind" in hands.run("open_app", {"name": "Spotify"})["result"]
+    assert done == [("behind", 99)] and state["hwnd"] == 77 and hands.window == 99
+    hands.frame = Frame(b"", 0, 0, 1000, 1000, 99)
+    hands.reader.direct, hands.reader.items = True, [uia.Element("Play", "button", 500, 500, 600, 540), SEARCH]
+    done.clear()
+    assert hands.run("click", {"target": "Search", "x": 200, "y": 120})["ok"]
+    assert hands.run("type_text", {"text": "lofi"})["ok"]
+    assert hands.run("click", {"target": "Play", "x": 550, "y": 520})["ok"]
+    assert done == [] and state["hwnd"] == 77 and not face.asked
+    # Whatever does need the screen leaves the game alone and asks.
+    for name, args in (("press_keys", {"keys": "enter"}), ("scroll", {"direction": "up", "x": 5, "y": 5}),
+                       ("open_url", {"url": "https://example.com"}), ("manage_window", {"action": "switch", "name": "Spotify"})):
+        assert "full-screen game" in hands.run(name, args)["result"]
+    assert done == [] and state["hwnd"] == 77
+
+
+def test_windows_and_power(rig, monkeypatch):
+    hands, face, done, state = rig
+    state["windows"] = [(77, "Chat | Discord"), (99, "Notes")]
+    assert hands.run("manage_window", {"action": "list"})["result"] == "Chat | Discord\nNotes"
+    assert hands.run("manage_window", {"action": "switch", "name": "notes"})["ok"] and state["hwnd"] == 99
+    assert "no open window" in hands.run("manage_window", {"action": "close", "name": "Paint"})["result"]
+    ran = []
+    monkeypatch.setattr(actions.subprocess, "Popen", lambda *a, **k: ran.append(a))
+    assert not hands.run("pc_power", {"action": "shutdown"})["ok"] and face.asked and not ran
 
 
 @pytest.mark.parametrize("name,args", [
@@ -271,43 +398,17 @@ def test_look_at_screen_with_one_monitor(rig, monkeypatch):
     assert "only one monitor" in hands.run("look_at_screen", {"which": "next"})["result"]
 
 
-def test_grabbing_the_mouse_stops_it_until_the_next_request(rig, monkeypatch):
-    hands, _, done, _ = rig
-    where = [0, 0]
-    monkeypatch.setattr(win, "cursor_pos", lambda: tuple(where))
-    monkeypatch.setattr(win, "last_injected", 0.0)
-    click = {"target": "Search", "x": 200, "y": 120}
-    where[0] = 500
-    hands.watch()  # nothing is running, so this is just someone using their PC
-    hands._user_moved = -100
-    assert hands.run("click", click)["ok"]
-    hands.watch()
-    where[0] += 20
-    hands.watch()  # a nudge
-    assert not hands._taken
-    where[0] += 60
-    hands.watch()
-    hands._user_moved = -100
-    done.clear()
-    assert "took the mouse" in hands.run("click", click)["result"] and not acted(done)
-    assert hands.run("press_keys", {"keys": "volumeup"})["ok"]  # no mouse needed
-    hands.heard("carry on")
-    assert hands.run("click", click)["ok"]
+def test_a_window_on_the_second_screen_can_be_used_during_a_game(rig):
+    hands, _, done, state = rig
+    state.update(game=True, under=99, windows=[(77, "Game"), (99, "Spotify")])
+    hands.reader.direct, hands.reader.items = True, [uia.Element("Play", "button", 500, 500, 600, 540)]
+    assert hands.run("click", {"target": "Play", "x": 550, "y": 520})["ok"]
+    assert hands.reader.pressed == ["Play"] and acted(done) == [] and state["hwnd"] == 77
 
 
-def test_moving_the_mouse_to_answer_is_not_grabbing_it(rig, monkeypatch):
-    hands, face, done, _ = rig
-    where = [0, 0]
-    monkeypatch.setattr(win, "cursor_pos", lambda: tuple(where))
-    monkeypatch.setattr(win, "last_injected", 0.0)
-
-    def reply():
-        where[0] = 700
-        hands.watch()
-        hands.answer(True)
-
-    face.reply = reply
-    assert hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
-    where[0] = 760
-    hands.watch()  # the hand is still leaving the button
-    assert not hands._taken
+def test_the_taskbar_still_brings_things_forward(rig):
+    hands, _, done, state = rig
+    state.update(under=5, windows=[(77, "Chat")])
+    hands.reader.direct, hands.reader.items = True, [uia.Element("Notes", "button", 500, 500, 600, 540)]
+    hands.reader.press = lambda *a: bool(state.update(hwnd=99)) or True
+    assert hands.run("click", {"target": "Notes", "x": 550, "y": 520})["ok"] and state["hwnd"] == 99

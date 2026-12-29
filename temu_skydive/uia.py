@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ class Element:
         return (dx * dx + dy * dy) ** 0.5
 
 
+PRESSABLE = {"button", "checkbox", "combobox", "link", "list item", "menu item", "radio", "tab", "tree item", "split button"}
 NOTHING = Element("", "", 0, 0, 0, 0)
 _FILLER = {"the", "a", "an", "button", "icon", "link", "tab", "field", "box", "menu", "item", "in", "on", "of", "to"}
 
@@ -86,6 +88,7 @@ class Reader:
         self.uia = uia = comtypes.client.CreateObject(U.CUIAutomation8, interface=U.IUIAutomation2)
         uia.ConnectionTimeout = 1500
         uia.TransactionTimeout = 1500
+        uia.AutoSetFocus = False  # or every press first tries to bring its window forward, for two seconds
         cond = uia.CreatePropertyCondition(30003, 50000)
         for kind in list(KINDS)[1:]:
             cond = uia.CreateOrCondition(cond, uia.CreatePropertyCondition(30003, kind))
@@ -129,3 +132,102 @@ class Reader:
     def focused(self) -> Element:
         fn = lambda: self._element(self.uia.GetFocusedElementBuildCache(self.cache))  # noqa: E731
         return self._run(fn, timeout=0.6, default=NOTHING)
+
+    # --- acting without the mouse ---
+
+    def _live(self, hwnd: int, e: Element):
+        """The same control again: right name and kind, and about where it was."""
+        found = self.uia.ElementFromHandle(hwnd).FindAllBuildCache(4, self.cond, self.cache)
+        best, near = None, 60.0
+        for i in range(min(found.Length, 1500)):
+            x = found.GetElement(i)
+            seen = self._element(x)
+            if (seen.name, seen.kind) == (e.name, e.kind) and (far := abs(seen.left - e.left) + abs(seen.top - e.top)) < near:
+                best, near = x, far
+        return best
+
+    def _pattern(self, e, name: str):
+        from comtypes.gen import UIAutomationClient as U
+
+        number, kind = {
+            "Invoke": (10000, U.IUIAutomationInvokePattern), "Value": (10002, U.IUIAutomationValuePattern),
+            "Expand": (10005, U.IUIAutomationExpandCollapsePattern),
+            "Select": (10010, U.IUIAutomationSelectionItemPattern), "Toggle": (10015, U.IUIAutomationTogglePattern),
+            "Legacy": (10018, U.IUIAutomationLegacyIAccessiblePattern),
+        }[name]  # fmt: skip
+        found = e.GetCurrentPattern(number)
+        return found.QueryInterface(kind) if found else None
+
+    def _press(self, hwnd: int, e: Element, twice: bool) -> bool:
+        live = self._live(hwnd, e)
+        if not live:
+            return False
+        rows = e.kind in ("list item", "tree item")
+        # Invoking a file opens it, which is what a double click does. One click only selects.
+        order = ["Invoke"] if twice else ["Select", "Invoke"] if rows else ["Invoke", "Toggle", "Select", "Expand"]
+        for name in order:
+            if p := self._pattern(live, name):
+                if name == "Expand" and p.CurrentExpandCollapseState == 1:
+                    p.Collapse()
+                else:
+                    getattr(p, name)()
+                return True
+        return False
+
+    def press(self, hwnd: int, e: Element, twice: bool = False) -> bool:
+        """Press a control directly. False only if nothing happened, so the mouse may be used instead."""
+        if e.kind not in PRESSABLE or (twice and e.kind not in ("list item", "tree item")):
+            return False
+        if self._busy and not self._busy.done():
+            return False
+        self._busy = self._pool.submit(self._press, hwnd, e, twice)
+        try:
+            return self._busy.result(2)
+        except FutureTimeout:
+            return True  # some apps answer only once the window they opened is closed
+        except Exception:  # noqa: BLE001 - COM raises anything
+            return False
+
+    def _focus_on(self, hwnd: int, e: Element) -> bool:
+        live = self._live(hwnd, e)
+        if live:
+            live.SetFocus()
+        return bool(live)
+
+    def focus_on(self, hwnd: int, e: Element) -> bool:
+        return self._run(self._focus_on, hwnd, e, timeout=1.5, default=False)
+
+    def _write(self, hwnd: int, e: Element, text: str, post) -> str:
+        live = self._live(hwnd, e)
+        box = live and self._pattern(live, "Value")
+        if not box or box.CurrentIsReadOnly or live.CurrentIsPassword:
+            return "no"
+        before = box.CurrentValue or ""
+        if post:  # web pages only notice real typing
+            there = bool(live.CurrentHasKeyboardFocus)  # then the caret is already where they or we left it
+            for turn in range(20 if not there else 0):
+                if turn % 5 == 0:
+                    if not (old := self._pattern(live, "Legacy")):
+                        return "no"
+                    old.Select(1)  # the caret goes there, but unlike SetFocus the window stays where it is
+                time.sleep(0.1)
+                if live.CurrentHasKeyboardFocus:
+                    time.sleep(0.1)
+                    break
+            if not live.CurrentHasKeyboardFocus:
+                return "no"  # it would end up somewhere else
+            post(hwnd, text, not there and bool(before))
+        else:
+            box.SetValue(before + text)
+        squeeze = lambda t: re.sub(r"\s+", "", t or "")  # noqa: E731
+        now = before
+        for _ in range(30):  # a covered window may be slow to tell
+            time.sleep(0.1)
+            now = box.CurrentValue or ""
+            if squeeze(now).count(squeeze(text)) > squeeze(before).count(squeeze(text)):
+                return "yes"
+        return "no" if now == before and not post else "unsure"
+
+    def write(self, hwnd: int, e: Element, text: str, post=None) -> str:
+        """Type into a field of a window that isn't active: 'yes', 'no' (surely nothing was typed) or 'unsure'."""
+        return self._run(self._write, hwnd, e, text, post, timeout=6, default="unsure")

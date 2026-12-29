@@ -447,14 +447,6 @@ class Bridge(QObject):
         if self.panel_hwnd:
             win.set_click_through(self.panel_hwnd, on)
 
-    def covers(self, x: int, y: int) -> bool:
-        r = win.w.RECT()
-        return bool(
-            self.panel_hwnd and win.user32.IsWindowVisible(self.panel_hwnd)
-            and win.user32.GetWindowRect(self.panel_hwnd, win.ctypes.byref(r))
-            and r.left <= x < r.right and r.top <= y < r.bottom
-        )  # fmt: skip
-
 
 class Panel(QWidget):
     def __init__(self, bridge: Bridge, hands: Hands, settings: config.Settings, make_brain) -> None:
@@ -1412,7 +1404,7 @@ def tray(app: QApplication, panel: Panel, hotkey: str) -> QSystemTrayIcon:
 
 
 def watch(hands: Hands, bridge: Bridge) -> None:
-    """Runs on its own thread: the user's mouse, and Esc pressed twice within a second."""
+    """Runs on its own thread: which window the user works in, and Esc pressed twice within a second."""
     was_down, last = False, 0.0
     while True:
         time.sleep(0.03)
@@ -1420,7 +1412,7 @@ def watch(hands: Hands, bridge: Bridge) -> None:
         down = win.key_down("esc")
         if down and not was_down and time.monotonic() - win.last_injected > 0.15:
             now = time.monotonic()
-            if win.fullscreen(hands.window) and not hands.busy:
+            if win.fullscreen(hands.user_window) and not hands.busy:
                 last = 0.0  # in a game Esc is the menu key, and there is nothing to stop
             elif now - last < 1.0:
                 hands.halt()  # right now, without waiting for the UI thread

@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import webbrowser
+from contextlib import contextmanager
 from typing import Protocol
 
 from . import apps, guard, skills, uia, win
@@ -16,9 +17,8 @@ from .screen import Frame
 
 APPROVAL_SECONDS = 30
 TAKEOVER_SECONDS = 120
-GRABBED = 40  # pixels the user moves the mouse before it counts as taking over
-TAKEN = ("the user took the mouse, so this was stopped. Do nothing more on the screen. Say in a few words that you "
-         "stopped, and go on only when they ask.")  # fmt: skip
+LOADING_SECONDS = 15  # how long a new app gets to show its window
+ALONGSIDE = 30  # seconds after its last action in which it still counts as busy in its own window
 HANDS_ON = {"click", "type_text", "press_keys", "scroll", "drag", "open_app", "open_url"}
 
 
@@ -39,7 +39,6 @@ class Face(Protocol):
     def ask(self, title: str, detail: str, reason: str, seconds: int) -> None: ...
     def ask_done(self) -> None: ...
     def pass_through(self, on: bool) -> None: ...
-    def covers(self, x: int, y: int) -> bool: ...
     def sound(self, what: str, on: bool) -> None: ...
 
 
@@ -63,14 +62,21 @@ TOOLS = [
           count=_p("integer", "2 for a double click. Default 1")),
     _tool("type_text", "Type into whatever has keyboard focus. Click the field first. Does not press Enter.",
           ["text"], text=_p("string", "Text to type")),
-    _tool("press_keys", "Press one key or shortcut, e.g. 'enter', 'ctrl+t', 'alt+tab', 'playpause', 'volumeup'.", ["keys"],
-          keys=_p("string", "Keys joined with +"), times=_p("integer", "Repeat count, default 1. One volume press is 2%"),
+    _tool("press_keys", "Press one key or shortcut, e.g. 'enter', 'ctrl+t', 'alt+tab'.", ["keys"],
+          keys=_p("string", "Keys joined with +"), times=_p("integer", "Repeat count, default 1"),
           sends=_p("boolean", "True if this sends a message, submits, buys or deletes something")),
     _tool("scroll", "Scroll at a point.", ["direction", "x", "y"],
           direction=_p("string", "Where to go", enum=["up", "down", "left", "right"]),
           amount=_p("integer", "Wheel notches, 1-20. Default 5"), x=_X, y=_Y),
     _tool("drag", "Drag from one point to another.", ["x1", "y1", "x2", "y2"], x1=_X, y1=_Y, x2=_X, y2=_Y),
-    _tool("open_app", "Open an installed app from the Start menu.", ["name"], name=_p("string", "App name")),
+    _tool("open_app", "Open an app, or go to it if it is open already.", ["name"], name=_p("string", "App name"),
+          background=_p("boolean", "True if the user didn't ask to see the app and you only need it for the task. Then it stays "
+                        "behind their windows and you work in it there. During a game it always does")),
+    _tool("manage_window", "List the open windows, or switch to, minimize, maximize, restore or close one.", ["action"],
+          action=_p("string", "What to do", enum=["list", "switch", "minimize", "maximize", "restore", "close"]),
+          name=_p("string", "Part of the window's title. Empty means the active one")),
+    _tool("pc_power", "Lock the PC, or put it to sleep, restart it or shut it down.", ["action"],
+          action=_p("string", "What to do", enum=["lock", "sleep", "restart", "shutdown"])),
     _tool("open_url", "Open a web page in front of the user. Only when they ask to open or see a page, never to look something up.", ["url"],
           url=_p("string", "Full http or https address")),
     _tool("read_window", "List the buttons, links and fields of the active window with exact positions. "
@@ -103,13 +109,15 @@ class Hands:
         self._wants_screen = 0.0
         self._screen_until = 0.0
         self._target_window = 0
-        self._expected_cursor = win.cursor_pos()
-        self._user_moved = 0.0
-        self._anchor = self._expected_cursor  # where the pointer was when we last had it
-        self._acting = False  # inside an action that uses the mouse, keyboard or windows
-        self._acted = -100.0  # when the last such action ended
-        self._calm_until = 0.0
-        self._taken = False  # the user grabbed the mouse; hands off until they ask for something
+        self._mouse_at = win.cursor_pos()
+        self._mouse_used = -100.0  # when the user last moved the mouse
+        self._acted = -100.0  # when we last did something on the screen
+        self._work = 0  # the window we are working in
+        self._apart = False  # the user is busy in another window meanwhile
+        self._switched = -100.0  # when the user last pressed something that can change the active window
+        self._seen = 0  # the active window when we last looked
+        self._field: tuple[int, uia.Element] | None = None  # the field we clicked last
+        self._pressed: tuple = ()  # what was last pressed without the mouse, and when
         self._typed = ""
         self._apps: dict[str, str] = {}
         self._screen: int | None = None  # a monitor the user pinned, or None to follow the active window
@@ -117,22 +125,28 @@ class Hands:
     # --- called by the watcher and the UI ---
 
     def watch(self) -> None:
-        """Call often. Notices the user's mouse and remembers which window they work in."""
-        pos = win.cursor_pos()
-        now = time.monotonic()
-        working = self._acting or now - self._acted < 5
-        if not working or self.asking or now < self._calm_until or now - win.last_injected < 0.15 or self.face.covers(*pos):
-            self._anchor = pos
-        elif abs(pos[0] - self._anchor[0]) + abs(pos[1] - self._anchor[1]) > GRABBED:
-            self._taken = True
-        ex, ey = self._expected_cursor
-        if abs(pos[0] - ex) + abs(pos[1] - ey) > 8:
-            self._expected_cursor = pos
-            if time.monotonic() - win.last_injected > 0.15 and not self.face.covers(*pos):
-                self._user_moved = time.monotonic()
+        """Call often. Remembers which window the user works in, and which one we do."""
+        now, pos = time.monotonic(), win.cursor_pos()
+        if pos != self._mouse_at:
+            self._mouse_at = pos
+            if now - win.last_injected > 0.15:
+                self._mouse_used = now
+        if win.switching():
+            self._switched = now
         hwnd = win.foreground()
-        if hwnd and not win.is_ours(hwnd):
-            self._target_window = hwnd
+        if not hwnd or win.is_ours(hwnd):
+            return
+        self._target_window = hwnd
+        # In a game nobody switches windows, so our place behind it is kept for longer.
+        busy = self.busy or now - self._acted < (ALONGSIDE * 4 if self._apart and self.in_game else ALONGSIDE)
+        if hwnd != self._seen:
+            if busy and self._work and self._seen == self._work and now - self._switched < 0.7:
+                self._apart = True  # they clicked over to something else while we were working
+            self._seen = hwnd
+        if hwnd == self._work or not busy or not win.usable(self._work):
+            self._apart = False
+        if not self._apart:
+            self._work = hwnd
 
     def answer(self, yes: bool) -> None:
         self._answer = yes
@@ -144,14 +158,10 @@ class Hands:
 
     def reset(self) -> None:
         self.stop.clear()
-        self.go_on()
+        self._apart, self._work, self._field = False, 0, None
         self._typed = ""
         self._wants_screen = self._screen_until = 0.0
         self._screen = None
-
-    def go_on(self) -> None:
-        """The user asked for something, so it may use the mouse again."""
-        self._taken = False
 
     def installed(self, name: str) -> bool:
         return name.lower().strip() in {n.lower() for n in self._apps}
@@ -164,9 +174,23 @@ class Hands:
         return win.monitor_rect(self.window)
 
     @property
-    def window(self) -> int:
+    def user_window(self) -> int:
         hwnd = win.foreground()
         return hwnd if hwnd and not win.is_ours(hwnd) else self._target_window
+
+    @property
+    def window(self) -> int:
+        """The one we work in: the user's own, unless they moved on to another meanwhile."""
+        return self._work if self._apart and win.usable(self._work) else self.user_window
+
+    @property
+    def in_game(self) -> bool:
+        return win.fullscreen(self.user_window)
+
+    def covered_window(self) -> int:
+        """Our window, if the user has theirs in front of it."""
+        hwnd = self._work
+        return hwnd if self._apart and win.usable(hwnd) and win.covered(hwnd) else 0
 
     @property
     def wants_yes(self) -> bool:
@@ -174,7 +198,8 @@ class Hands:
 
     def heard(self, text: str, name: str = "") -> None:
         """Every request the user speaks or types. Only their own yes lets it interrupt a full-screen app."""
-        self.go_on()
+        if time.monotonic() - self._acted > 8 and not self.busy and not self.in_game:
+            self._apart = False  # a new request is about what they are looking at
         if time.monotonic() - self._wants_screen > 45:
             return
         answer = guard.spoken_answer(text, name)
@@ -197,10 +222,7 @@ class Hands:
                 fn = getattr(self, f"do_{name}", None) if name in {t["name"] for t in TOOLS} else None
                 if not fn:
                     raise Refused(f"There is no tool called {name}.")
-                self._acting = name in HANDS_ON and not self._media(args or {})
                 self._check()
-                if self._acting:
-                    self._respect_game()
                 result = {"ok": True, "result": fn(**(args or {}))}
             except Stopped:
                 result = {"ok": False, "result": "The user pressed stop. Do nothing more."}
@@ -210,8 +232,8 @@ class Hands:
                 result = {"ok": False, "result": f"NOT done: wrong arguments for {name}."}
             finally:
                 self.busy = False
-                if self._acting:
-                    self._acting, self._acted = False, time.monotonic()
+                if name in HANDS_ON:
+                    self._acted = time.monotonic()
                 self.face.pass_through(False)
             log_action(name, args or {}, str(result["result"])[:300])
             if not self.stop.is_set():
@@ -221,25 +243,14 @@ class Hands:
     def _check(self) -> None:
         if self.stop.is_set():
             raise Stopped
-        if self._acting and self._taken:
-            raise Refused(TAKEN)
 
     def _sleep(self, seconds: float) -> None:
         if self.stop.wait(seconds):
             raise Stopped
-        self._check()
-
-    @staticmethod
-    def _media(args: dict) -> bool:
-        """Volume and music keys don't take focus, so they are fine at any time."""
-        try:
-            return bool(args.get("keys")) and set(win.parse_keys(str(args["keys"]))) <= win.MEDIA
-        except ValueError:
-            return False
 
     def _respect_game(self) -> None:
         """Never pull the user out of a full-screen game or video unless they said yes to that."""
-        if not win.fullscreen(self.window):
+        if not self.in_game:
             return
         waited = time.monotonic() + 1.2  # their yes may still be on its way from the microphone
         while self._wants_screen and time.monotonic() < waited:
@@ -249,34 +260,63 @@ class Hands:
             return
         self._wants_screen = time.monotonic()
         raise Refused(
-            "the user is in a full-screen game or video, and this would pull them out of it. Nothing was touched. "
-            "If a background lookup can answer, use that. Otherwise ask in one short sentence if you may take over "
+            "the user is in a full-screen game or video, and this needs the screen. Nothing was touched. "
+            "If a background tool can do it (music, set_volume, a lookup, an app opened in the background), use that. Otherwise ask in one short sentence if you may take over "
             "the screen, then wait for a yes."
         )
 
-    def _ready(self) -> int:
-        """Wait out the user's own mouse use, then make sure input goes to their app and not our panel."""
-        if time.monotonic() - self._user_moved < 0.8:
-            deadline = time.monotonic() + 8
-            while time.monotonic() - self._user_moved < 0.8:
-                if time.monotonic() > deadline:
-                    raise Refused("the user is using the mouse. Wait for them to finish or ask.")
-                self._sleep(0.05)
-            raise Refused("the user just moved the mouse, so the screen may have changed. Look again, then retry.")
-        hwnd = win.foreground()
-        if not hwnd or win.is_ours(hwnd):
-            win.focus(self._target_window)
-            hwnd = win.foreground()
-            if win.is_ours(hwnd):
-                raise Refused("no app window is active. Click the window you need first.")
+    def _reachable(self, hwnd: int) -> int:
         if win.outranks_us(hwnd):
             raise Refused("this window runs as administrator and Windows blocks control of it. Tell the user.")
         return hwnd
+
+    @contextmanager
+    def _borrow(self, hwnd: int, mouse: bool = False):
+        """The real mouse and keyboard, for a moment. Waits for a pause in the user's own work and then puts back
+        their window and pointer, so both can use the PC at once."""
+        self._respect_game()
+        deadline = time.monotonic() + 8
+        while win.user_idle() < 0.3:
+            if time.monotonic() > deadline:
+                raise Refused("the user is busy with the mouse and keyboard, and this needs them for a moment. Try again.")
+            self._sleep(0.05)
+        theirs, spot, apart = win.foreground(), win.cursor_pos(), self._apart
+        sharing = apart or time.monotonic() - self._mouse_used < 10
+        self._reachable(hwnd)
+        if theirs != hwnd and (apart or win.is_ours(theirs)) and not win.focus(hwnd):
+            raise Refused("the window couldn't be brought forward. Try switching to it with manage_window.")
+        if win.is_ours(win.foreground()):
+            raise Refused("no app window is active. Click the window you need first.")
+        try:
+            yield
+        finally:
+            if mouse and sharing:
+                time.sleep(0.05)
+                win.move_to(*spot)
+            if apart:
+                self._give_back(theirs)
+
+    def _give_back(self, theirs: int) -> None:
+        """If our action pulled a window in front of the user's, that is the one to go on in, but behind theirs."""
+        now = win.foreground()
+        if now == theirs or not theirs:
+            return
+        if now and not win.is_ours(now):
+            self._work = now
+        win.focus(theirs)
 
     def _point(self, x, y) -> tuple[int, int]:
         if self.frame is None:
             raise Refused("no screen picture yet, try again in a second.")
         return self.frame.to_pixels(float(x), float(y))
+
+    def _window_at(self, px: int, py: int) -> int:
+        if self.frame.hwnd:
+            return self.frame.hwnd
+        hwnd = win.window_at(px, py)
+        if self.covered_window() and hwnd == self.user_window:
+            raise Refused("the user has put their own window there since your last picture. Look at the new picture, then retry.")
+        return hwnd if hwnd and not win.is_ours(hwnd) else self.window
 
     def _approve(self, title: str, detail: str, reason: str) -> None:
         self._answer = None
@@ -289,10 +329,8 @@ class Hands:
         self.asking = False
         self.face.ask_done()
         self.face.pass_through(True)
-        self._calm_until = time.monotonic() + 1.5
         self._check()
         yes = self._answer
-        self._user_moved = 0.0  # they had to move the mouse to answer
         if yes is None:
             raise Refused("the user did not answer the approval request in time. Treat that as no.")
         if not yes:
@@ -316,6 +354,10 @@ class Hands:
         self._sleep(0.2)
 
     def _find(self, hwnd: int, target: str, x: int, y: int) -> uia.Element | None:
+        if self.frame and self.frame.hwnd:  # it is behind something, so go by its own list
+            things = self.reader.elements(hwnd, 1.5)
+            inside = [e for e in things if e.contains(x, y) and e.kind != "document"]
+            return uia.snap(things, target, x, y) or min(inside, key=lambda e: (e.right - e.left) * (e.bottom - e.top), default=None)
         hit = self.reader.at(x, y)
         if hit.name and hit.kind not in ("document", "other") and uia.similarity(target, hit.name) >= 0.6:
             return hit
@@ -324,42 +366,95 @@ class Hands:
     def do_click(self, target: str, x, y, button: str = "left", count: int = 1) -> str:
         if button not in ("left", "right"):
             raise ValueError("button must be left or right")
-        hwnd = self._ready()
         px, py = self._point(x, y)
+        behind = self.frame.hwnd
         self.face.pass_through(True)  # look at, and click, what is behind our own panel
+        hwnd = self._reachable(self._window_at(px, py))
+        if hwnd == self.user_window:
+            self._respect_game()
+        elif not self._apart and any(hwnd == h for h, _ in win.windows()):
+            self._work, self._apart = hwnd, True  # another window they can see, e.g. on the second screen
         found = self._find(hwnd, target, px, py)
         if found and not found.contains(px, py):
             px, py = found.center
         # Judge what is really under the pointer, whatever the model calls it.
-        under = found or self.reader.at(px, py)
+        look = lambda: uia.NOTHING if behind else self.reader.at(px, py)  # noqa: E731
+        under = found or look()
         label = under.name if under.kind != "document" else ""
         title = win.title_of(hwnd)
-        reason = guard.click_reason(target, label, title) if button == "left" else None
-        self._go(px, py)
+        reason = guard.click_reason(target, label, title or win.title_of(self.window)) if button == "left" else None
+        if not behind:
+            self._go(px, py)
         if reason:
-            before = self.reader.at(px, py).name
+            before = look().name
             what = f"Click “{(label or target)[:80]}”"
             self._approve(what, self._context(title), reason)
-            if win.foreground() != hwnd:
-                win.focus(hwnd)
-            now = self.reader.at(px, py).name
-            if win.foreground() != hwnd or win.title_of(hwnd) != title or now != before:
+            if win.title_of(hwnd) != title or look().name != before or (
+                behind and found not in self.reader.elements(hwnd, 1.5)
+            ):
                 raise Refused("the screen changed while waiting for approval. Look again and ask again.")
         self._check()
-        win.move_to(px, py)
-        self._expected_cursor = (px, py)
-        time.sleep(0.03)
-        win.click(button, max(1, min(int(count), 3)))
-        self.face.pulse()
-        self._sleep(0.3)
-        return f"Clicked {under.kind} “{label[:80]}”." if label else f"Clicked at the point you gave for “{target}”."
+        count = max(1, min(int(count), 3))
+        name = f"{under.kind} “{label[:80]}”" if label else f"the point you gave for “{target}”"
+        this = (hwnd, under, count)
+        again = self._pressed[:3] == this and time.monotonic() - self._pressed[3] < 20
+        self._field = (hwnd, under) if under.kind == "field" else None
+        if button == "left" and count < 3 and not again and self._directly(hwnd, under, count):
+            self._pressed = (*this, time.monotonic())
+            self.face.pulse()
+            self._sleep(0.3)
+            return f"Clicked {name}. If nothing changed, click it once more and the real mouse is used."
+        self._pressed = ()
+        with self._borrow(hwnd, mouse=True):
+            if win.window_at(px, py) != hwnd:
+                raise Refused("something else is in front of that now. Look again.")
+            win.move_to(px, py)
+            time.sleep(0.03)
+            win.click(button, count)
+            self.face.pulse()
+            self._sleep(0.15)
+        self._sleep(0.2)
+        return f"Clicked {name}."
+
+    def _directly(self, hwnd: int, e: uia.Element, count: int) -> bool:
+        """Through Windows instead of the mouse, so the user's pointer stays where it is."""
+        theirs, apart = win.foreground(), self._apart
+        if e.kind == "field":
+            # Typing goes straight into it later, so while the user works elsewhere there is nothing to do yet.
+            return apart and count == 1
+        done = self.reader.press(hwnd, e, count == 2)
+        if done and apart:
+            for _ in range(6):  # some apps come forward when pressed
+                self._sleep(0.05)
+                self._give_back(theirs)
+        return done
 
     def _context(self, title: str) -> str:
         typed = f"\nText: “{self._typed[-400:]}”" if self._typed else ""
         return f"In: {title[:100] or 'the active window'}{typed}"
 
     def do_type_text(self, text: str) -> str:
-        hwnd = self._ready()
+        if refusal := guard.text_refusal(text, bool(self._field and self._field[1].password)):
+            raise Refused(refusal)
+        elsewhere = self._apart and self._field and self._field[0] != self.user_window
+        if elsewhere and "\n" not in text and win.usable(self._field[0]):
+            hwnd, box = self._field
+            theirs = win.foreground()
+            done = self.reader.write(self._reachable(hwnd), box, text, win.post_text if win.is_chromium(hwnd) else None)
+            self._give_back(theirs)
+            if done == "unsure":
+                raise Refused("the text may be there, fully or partly, but the app didn't confirm it. Look at the field first and "
+                              "never type it again unless the picture shows it is missing.")
+            if done == "yes":
+                self._typed = (self._typed + text)[-2000:]
+                return f"Typed {len(text)} characters into “{box.name[:60]}”."
+        hwnd = self.window
+        with self._borrow(hwnd):
+            if elsewhere and self._field[0] == hwnd:
+                self.reader.focus_on(*self._field)
+            return self._type_here(win.foreground(), text)
+
+    def _type_here(self, hwnd: int, text: str) -> str:
         focus = self.reader.focused()
         if refusal := guard.text_refusal(text, focus.password):
             raise Refused(refusal)
@@ -383,67 +478,84 @@ class Hands:
 
     def do_press_keys(self, keys: str, times: int = 1, sends: bool = False) -> str:
         names = win.parse_keys(keys)
-        if set(names) <= win.MEDIA:
+        if set(names) <= win.MEDIA:  # these reach the music app from anywhere, also from a game
             for _ in range(max(1, min(int(times), 50))):
                 self._check()
                 win.press(names)
             return f"Pressed {'+'.join(names)}."
-        hwnd = self._ready()
-        focus = self.reader.focused()
-        process, title = win.process_of(hwnd), win.title_of(hwnd)
-        reason = guard.keys_reason(set(names), process, title, focus.name, focus.kind, str(sends).lower() == "true")
+        hwnd = self.window
         times = max(1, min(int(times), 30))
+        with self._borrow(hwnd):
+            hwnd = win.foreground()
+            if self._field and self._field[0] == hwnd and self._apart:
+                self.reader.focus_on(*self._field)
+            focus = self.reader.focused()
+            process, title = win.process_of(hwnd), win.title_of(hwnd)
+            reason = guard.keys_reason(set(names), process, title, focus.name, focus.kind, str(sends).lower() == "true")
+            if not reason:
+                self._press(names, times)
         if reason:
             times = 1
             self._approve(f"Press {'+'.join(names).title()}", self._context(title), reason)
-            if win.foreground() != hwnd:
-                win.focus(hwnd)
-            if win.foreground() != hwnd or self.reader.focused().name != focus.name:
-                raise Refused("the screen changed while waiting for approval. Look again and ask again.")
-        for _ in range(times):
-            self._check()
-            win.press(names)
-            time.sleep(0.03)
+            with self._borrow(hwnd):
+                if win.foreground() != hwnd or win.title_of(hwnd) != title or self.reader.focused().name != focus.name:
+                    raise Refused("the screen changed while waiting for approval. Look again and ask again.")
+                self._press(names, 1)
         if "enter" in names or "delete" in names:
             self._typed = ""
         self._sleep(0.3)
         return f"Pressed {'+'.join(names)}" + (f" {times} times." if times > 1 else ".")
 
+    def _press(self, names: list[str], times: int) -> None:
+        for _ in range(times):
+            self._check()
+            win.press(names)
+            time.sleep(0.03)
+        time.sleep(0.05)  # the app has to get them before the user's window comes back
+
     def do_scroll(self, direction: str, x, y, amount: int = 5) -> str:
         dx, dy = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}[direction]
-        self._ready()
         px, py = self._point(x, y)
         n = max(1, min(int(amount), 20))
-        self._go(px, py)
         self.face.pass_through(True)
-        win.move_to(px, py)
-        self._expected_cursor = (px, py)
-        for _ in range(n):
-            self._check()
-            win.wheel(dx, dy)
-            time.sleep(0.015)
-        self._sleep(0.25)
+        hwnd = self._window_at(px, py)
+        with self._borrow(hwnd, mouse=True):
+            self._go(px, py)
+            win.move_to(px, py)
+            for _ in range(n):
+                self._check()
+                win.wheel(dx, dy)
+                time.sleep(0.015)
+            self._sleep(0.15)
+        self._sleep(0.1)
         return f"Scrolled {direction}."
 
     def do_drag(self, x1, y1, x2, y2) -> str:
-        hwnd = self._ready()
         a, b = self._point(x1, y1), self._point(x2, y2)
+        self.face.pass_through(True)
+        hwnd = self._window_at(*a)
         drop = self.reader.at(*b)
-        self._go(*a)
         if guard.RISKY.search(drop.name) or "recycle bin" in drop.name.lower() or "סל המיחזור" in drop.name:
             self._approve(f"Drag onto “{drop.name[:80]}”", self._context(win.title_of(hwnd)), "this may delete it")
-        self.face.pass_through(True)
-        self.face.glide(*b, 400)
-        win.drag(*a, *b)
-        self._expected_cursor = b
+            self.face.pass_through(True)
+        with self._borrow(hwnd, mouse=True):
+            self._go(*a)
+            self.face.glide(*b, 400)
+            win.drag(*a, *b)
         self._sleep(0.3)
         return "Dragged."
 
     def do_open_url(self, url: str) -> str:
         if not url.lower().startswith(("http://", "https://")):
             raise Refused("only http and https addresses can be opened.")
-        before = self.window, win.title_of(self.window)
+        self._respect_game()
+        theirs, apart = win.foreground(), self._apart
+        before = self.user_window, win.title_of(self.user_window)
         webbrowser.open(url)
+        if apart:  # they are busy in another window, so the page opens behind it
+            opened = self._changed(before, 6)
+            self._give_back(theirs)
+            return "Page opened behind the user's window." if opened else "Asked the browser to open it; nothing visible yet."
         return "Page opened." if self._changed(before, 6) else "Asked the browser to open it; nothing visible yet."
 
     def _changed(self, before: tuple[int, str], seconds: float) -> bool:
@@ -480,7 +592,7 @@ class Hands:
         close = difflib.get_close_matches(want, list(lower), 1, 0.75)
         return lower[close[0]] if close else None
 
-    def do_open_app(self, name: str) -> str:
+    def do_open_app(self, name: str, background: bool = False) -> str:
         if not self._apps:
             self.load_apps()
         app = self.match_app(name)
@@ -489,11 +601,88 @@ class Hands:
             raise Refused(f"no installed app matches “{name}”. Closest: {', '.join(near) or 'none'}.")
         if guard.RISKY.search(app) and not guard.RISKY.search(name):
             raise Refused(f"the closest match is “{app}”, which is not what was asked.")
-        before = self.window, win.title_of(self.window)
+        if self.in_game or self._apart or str(background).lower() == "true":
+            return self._open_behind(app)
+        before = self.user_window, win.title_of(self.user_window)
         subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{self._apps[app]}"])
         if self._changed(before, 8):
             return f"Opened {app}."
         return f"Started {app}, but no new window has appeared yet."
+
+    def _windows_of(self, app: str) -> list[int]:
+        """Its open windows. A music app's title is often the song, so the program's name counts too."""
+        want = app.lower()
+        stem = lambda h: win.process_of(h).lower().removesuffix(".exe")  # noqa: E731
+        return [h for h, title in win.windows() if want in title.lower() or (len(s := stem(h)) > 2 and s in want.replace(" ", ""))]
+
+    def _open_behind(self, app: str) -> str:
+        """Open it without taking the user out of what they are doing, and go on working in it there."""
+        theirs, known = win.foreground(), {h for h, _ in win.windows()}
+        mine = next((h for h in self._windows_of(app) if h != theirs), 0)
+        if mine:
+            win.show_behind(mine)
+        else:
+            self._respect_game()  # a program that starts may push itself in front of the game
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{self._apps[app]}"])
+            end = time.monotonic() + LOADING_SECONDS
+            while not mine and time.monotonic() < end:
+                self._sleep(0.1)
+                fresh = [h for h in self._windows_of(app) if h not in known] or [h for h, _ in win.windows() if h not in known]
+                mine = fresh[0] if fresh else 0
+                if win.foreground() != theirs:
+                    win.focus(theirs)
+            if not mine:
+                raise Refused(f"{app} was started, but no window showed up. It may still be loading.")
+            for _ in range(10):  # apps like to push themselves forward while they load
+                win.show_behind(mine)
+                if win.foreground() != theirs:
+                    win.focus(theirs)
+                self._sleep(0.1)
+        self._work, self._apart, self._field, self._acted = mine, True, None, time.monotonic()
+        return f"{app} is open behind the user's window. Your next picture shows it, and you can work in it there."
+
+    def do_manage_window(self, action: str, name: str = "") -> str:
+        every = win.windows()
+        if action == "list":
+            return "\n".join(title[:90] for _, title in every[:30]) or "No windows are open."
+        want = str(name).lower().strip()
+        hwnd = next((h for h, t in every if want in t.lower()), 0) if want else self.window
+        if want and not hwnd and (app := self.match_app(name)):
+            hwnd = next(iter(self._windows_of(app)), 0)
+        if not hwnd:
+            raise Refused(f"no open window matches “{name}”. Open: {'; '.join(t[:50] for _, t in every[:12]) or 'none'}.")
+        self._reachable(hwnd)
+        title = win.title_of(hwnd)[:80]
+        if action == "close":
+            win.close(hwnd)
+            self._sleep(0.6)
+            return f"Closed “{title}”." if not win.usable(hwnd) else f"Asked “{title}” to close. It may be asking something first."
+        if action != "minimize":
+            self._respect_game()
+        if action == "switch":
+            if not win.focus(hwnd):
+                raise Refused("Windows didn't allow switching to it.")
+            self._work, self._apart = hwnd, False
+            return f"Switched to “{title}”."
+        if action not in ("minimize", "maximize", "restore"):
+            raise ValueError("unknown action")
+        win.show(hwnd, action)
+        self._sleep(0.3)
+        return f"Done: {action} “{title}”."
+
+    def do_pc_power(self, action: str) -> str:
+        if action == "lock":
+            win.user32.LockWorkStation()
+            return "Locked."
+        if action not in ("sleep", "restart", "shutdown"):
+            raise ValueError("unknown action")
+        what = {"sleep": "Put the PC to sleep", "restart": "Restart the PC", "shutdown": "Shut down the PC"}[action]
+        self._approve(what, "Unsaved work in open apps may be lost." if action != "sleep" else "", "it stops everything")
+        if action == "sleep":
+            win.sleep_pc()
+        else:
+            subprocess.Popen(["shutdown", "/r" if action == "restart" else "/s", "/t", "5"], creationflags=subprocess.CREATE_NO_WINDOW)
+        return "Doing it now."
 
     def do_look_at_screen(self, which: str = "next") -> str:
         mons = win.monitors()

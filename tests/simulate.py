@@ -79,9 +79,6 @@ class Desk:
     def halt(self):
         self.stop.set()
 
-    def go_on(self):
-        pass
-
     def installed(self, name):
         return False
 

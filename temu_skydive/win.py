@@ -42,6 +42,22 @@ class MONITORINFO(ctypes.Structure):
 user32.GetForegroundWindow.restype = w.HWND
 user32.SetForegroundWindow.argtypes = [w.HWND]
 user32.IsWindow.argtypes = [w.HWND]
+user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = [w.HWND]
+user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [w.POINT], w.HWND
+user32.GetAncestor.argtypes, user32.GetAncestor.restype = [w.HWND, w.UINT], w.HWND
+user32.GetWindowRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
+user32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+user32.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+user32.ShowWindowAsync.argtypes = [w.HWND, ctypes.c_int]
+user32.GetWindowTextLengthW.argtypes = [w.HWND]
+WNDENUMPROC = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+user32.EnumWindows.argtypes = [WNDENUMPROC, w.LPARAM]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", w.UINT), ("dwTime", w.DWORD)]
+
+
 user32.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
 user32.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
@@ -185,6 +201,22 @@ def wheel(dx: int, dy: int) -> None:
         _send([_mouse(0x1000, 120 * dx)])
 
 
+def user_idle() -> float:
+    """Seconds since the user last touched the mouse or keyboard. Our own input doesn't count."""
+    if any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in (1, 2, 4)):
+        return 0.0  # holding a button, so probably dragging
+    info = LASTINPUTINFO(cbSize=ctypes.sizeof(LASTINPUTINFO))
+    user32.GetLastInputInfo(ctypes.byref(info))
+    idle = ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000
+    return 99.0 if abs(time.monotonic() - idle - last_injected) < 0.06 else idle
+
+
+def switching() -> bool:
+    """Did the user just press something that changes the active window? Ask often: it reports what is new."""
+    states = [user32.GetAsyncKeyState(vk) & 0x8001 for vk in (1, 2, 0x09, 0x0D, 0x12, 0x5B)]
+    return any(states) and time.monotonic() - last_injected > 0.15
+
+
 def key_down(name: str) -> bool:
     return bool(user32.GetAsyncKeyState(VK[name]) & 0x8000)
 
@@ -252,9 +284,91 @@ def outranks_us(hwnd: int) -> bool:
 
 def focus(hwnd: int) -> bool:
     if hwnd and user32.IsWindow(hwnd):
+        if user32.IsIconic(hwnd):
+            user32.ShowWindowAsync(hwnd, 9)
         user32.SetForegroundWindow(hwnd)
         time.sleep(0.05)
+        if foreground() != hwnd:  # Windows only allows it right after input, so send a key that does nothing
+            _send([_key(0xE8, True)])
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.05)
     return foreground() == hwnd
+
+
+def usable(hwnd: int) -> bool:
+    return bool(hwnd and user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd))
+
+
+def window_at(x: int, y: int) -> int:
+    return user32.GetAncestor(user32.WindowFromPoint(w.POINT(x, y)), 2) or 0
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    r = w.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+def covered(hwnd: int) -> bool:
+    """Is a good part of this window behind others?"""
+    left, top, width, height = window_rect(hwnd)
+    spots = [window_at(left + width * i // 6, top + height * j // 6) for i in range(1, 6) for j in range(1, 6)]
+    return sum(s != hwnd and not is_ours(s) for s in spots) > 4
+
+
+def is_chromium(hwnd: int) -> bool:
+    """Browsers, and apps made of web pages such as Discord."""
+    buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, buf, 64)
+    return buf.value.startswith("Chrome_WidgetWin")
+
+
+def post_text(hwnd: int, text: str, at_end: bool = False) -> None:
+    """Typing for a window that isn't active."""
+    if at_end:
+        user32.PostMessageW(hwnd, 0x0100, 0x23, 1)  # the End key
+        user32.PostMessageW(hwnd, 0x0101, 0x23, 0xC0000001)
+        time.sleep(0.12)  # a browser takes the first letter right after a key as part of that key
+    data = text.encode("utf-16-le")
+    for i in range(0, len(data), 2):
+        user32.PostMessageW(hwnd, 0x0102, int.from_bytes(data[i : i + 2], "little"), 1)
+
+
+def windows() -> list[tuple[int, str]]:
+    """The windows a person would see in Alt+Tab, front to back."""
+    found: list[tuple[int, str]] = []
+
+    def each(hwnd, _):
+        cloaked = w.DWORD()
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(w.HWND(hwnd), 14, ctypes.byref(cloaked), 4)
+        tool = user32.GetWindowLongPtrW(hwnd, -20) & 0x80
+        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) and not cloaked.value and not tool:
+            if not is_ours(hwnd) and title_of(hwnd) != "Program Manager":
+                found.append((hwnd, title_of(hwnd)))
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(each), 0)
+    return found
+
+
+def show(hwnd: int, how: str) -> None:
+    user32.ShowWindowAsync(hwnd, {"minimize": 6, "maximize": 3, "restore": 9}[how])
+
+
+def show_behind(hwnd: int) -> None:
+    """Visible, so it can be worked in, but at the very back and without becoming active."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindowAsync(hwnd, 4)
+        time.sleep(0.15)
+    user32.SetWindowPos(w.HWND(hwnd), w.HWND(1), 0, 0, 0, 0, 0x4013)
+
+
+def sleep_pc() -> None:
+    ctypes.WinDLL("powrprof").SetSuspendState(False, False, False)
+
+
+def close(hwnd: int) -> None:
+    user32.PostMessageW(hwnd, 0x0010, 0, 0)  # the same as pressing X, so it can still ask to save
 
 
 def monitor_rect(hwnd: int) -> tuple[int, int, int, int]:

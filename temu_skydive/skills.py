@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from . import apps, guard, web
+from . import apps, guard, music, volume, web
 from .config import DATA_DIR
 from .web import _tool
 
@@ -26,6 +26,10 @@ TOOLS = [
     _tool("set_sound", "Mute or unmute yourself when the user asks. 'Mute', 'be quiet' or 'stop talking' means voice off: you still "
           "listen and answer in writing. Only 'stop listening' or 'mute my mic' means microphone off.", ["what", "on"],
           what="'voice' or 'microphone'", on="'yes' or 'no'"),
+    _tool("music", "Control the music or video that is playing in any app, also during a game. Always use this for play, pause, "
+          "skip and what's playing, never keys or the app's window.", ["action"],
+          action="'play' (resume), 'pause', 'next', 'previous' or 'now_playing'", app="Only if they name one, e.g. 'Spotify'"),
+    _tool("set_volume", "Set the PC's volume, or read it.", [], percent="'0' to '100', or '+10' / '-10' to change it. Empty to read it"),
     _tool("pc_status", "The time, and how this PC is doing: processor, memory, graphics card, disk, battery.", []),
 ]  # fmt: skip
 NAMES = {t["name"] for t in TOOLS} | apps.NAMES
@@ -202,6 +206,16 @@ class Skills(web.Web):
         if mic:
             return "The microphone is on." if on else "The microphone is off. The user turns it on again with the button on the panel."
         return "Your voice is on." if on else "Your voice is off. You still listen, and your answers show as text."
+
+    def music(self, action: str, app: str = "") -> str:
+        return music.control(str(action), str(app))
+
+    def set_volume(self, percent: str = "") -> str:
+        text = str(percent).strip().rstrip("%")
+        if text:
+            level = volume.get() + int(float(text)) if text[0] in "+-" else int(float(text))
+            volume.put(max(0, min(level, 100)))
+        return f"The volume is {volume.get()}%."
 
     def pc_status(self) -> str:
         import psutil
