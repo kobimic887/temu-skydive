@@ -79,6 +79,13 @@ class Desk:
     def halt(self):
         self.stop.set()
 
+    def near(self, args):
+        return ""
+
+    def fields(self):
+        return "; ".join(f"“{n}” x={round((a + c) / 2 / W * 1000)} y={round((b + e) / 2 / H * 1000)}"
+                         for n, (a, b, c, e) in self.buttons().items() if n in ("Message box", "Search"))  # fmt: skip
+
     def installed(self, name):
         return False
 

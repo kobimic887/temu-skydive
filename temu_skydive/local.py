@@ -18,12 +18,13 @@ import numpy as np
 from . import apps, guard, skills
 from .actions import TOOLS
 from .audio import MIC_RATE
-from .brain import Brain, promises_more
+from .brain import DO_IT, OWN_LOOKUP, Brain, only_explains, promises_more, unproven
 from .voices import Mouth, download
 
 OLLAMA = "http://127.0.0.1:11434"
 BIG, SMALL = "qwen3-vl:8b-instruct", "qwen3-vl:4b-instruct"
 MAX_STEPS = 30
+ROOM = 5000  # characters of conversation that fit next to the instructions, the tools and the picture
 ALL_TOOLS = [*skills.TOOLS, *apps.TOOLS, *TOOLS]  # what it may name; it is only offered what is connected
 SENTENCE = re.compile(r"(?<=[.!?…。])\s+|\n+")
 
@@ -136,8 +137,13 @@ NUDGE = ("[From the app: you called no tool, so nothing has happened yet. If you
          "for it now. If you can't, say so.]")  # fmt: skip
 
 
-CARRY_ON = ("[From the app: you stopped, but it looks unfinished. If there are steps left, do the next one now. If it is all "
-            "done, say so in a few words.]")  # fmt: skip
+CARRY_ON = ("[From the app: you stopped, but it looks unfinished. Don't say what you will do. If there are steps left, call the tool "
+            "for the next one now. If it is all done, say so in a few words.]")  # fmt: skip
+SAID_ONLY = ("[From the app: you said “{}” but called no tool, so that has NOT happened. It is the only thing left to do. Answer with a "
+             "tool call for its first step, such as open_app or click, and no words.]")  # fmt: skip
+NOT_YET = ("[From the app: it is NOT done. You only opened, read or typed something and clicked nothing after that, so nothing has "
+           "changed yet. Call the tool for the next step now: click the switch, button or field that does it, or press enter. Only if "
+           "the picture shows it was already that way before you came, say that it was.]")  # fmt: skip
 
 
 def empty_claim(said: str) -> bool:
@@ -154,7 +160,7 @@ def looks_like_call(text: str) -> bool:
 
 
 class LocalBrain(Brain):
-    lookup = "Use the weather tool for weather and web_search for everything else, then answer from the results."
+    lookup = OWN_LOOKUP
 
     async def session(self) -> None:
         try:
@@ -270,6 +276,7 @@ class LocalBrain(Brain):
             elif not self.turn or self.turn.done():
                 self.state("listening")
 
+    _note = ""  # a correction from the app that goes with the next picture
     _called = 0.0  # when its name was last heard while awake
 
     def _pass(self, chunk: bytes) -> None:
@@ -325,21 +332,33 @@ class LocalBrain(Brain):
         self.history.append({"role": "user", "content": text})
         speech: asyncio.Queue[str | None] = asyncio.Queue()
         speaker = asyncio.create_task(self._speak(speech))
-        acted = nudged = False
+        acted = nudged = told = checked = False
+        self._steps.clear()
+        self._last_step, self._stuck, self._note = "", 0, ""
         reminded = 0
         said = ""
         try:
             for _ in range(MAX_STEPS):
                 self.state("thinking")
-                said, calls = await self._ask(speech)
+                said, calls, held = await self._ask(speech, "" if acted or told else text, acted and not checked and unproven(text, self._last_step, ""))
                 message = {"role": "assistant", "content": said}
                 if calls:
                     message["tool_calls"] = calls
                 self.history.append(message)
                 if not calls:
-                    if acted and reminded < 2 and (not said.strip() or promises_more(said)):
+                    if not told and only_explains(text, said):
+                        told = True
+                        self._correct(DO_IT)
+                        continue
+                    if acted and not checked and not promises_more(said) and unproven(text, self._last_step, said):
+                        checked = True
+                        self._correct(NOT_YET)
+                        continue
+                    for s in held:
+                        speech.put_nowait(s)
+                    if acted and reminded < 3 and (not said.strip() or promises_more(said)):
                         reminded += 1
-                        self.history.append({"role": "system", "content": CARRY_ON})
+                        self._correct(SAID_ONLY.format(re.split(r"(?<=[.!?…])\s+", said.strip())[-1][:200]) if promises_more(said) else CARRY_ON)
                         continue
                     if acted or not empty_claim(said):
                         break
@@ -347,7 +366,7 @@ class LocalBrain(Brain):
                         self.ui.problem("It said that, but didn't actually do anything. Try saying it another way.")
                         break
                     nudged = True
-                    self.history.append({"role": "system", "content": NUDGE})
+                    self._correct(NUDGE)
                     continue
                 acted = True
                 for call in calls:
@@ -368,11 +387,47 @@ class LocalBrain(Brain):
             speaker.cancel()
             self._trim()
 
+    def _correct(self, note: str) -> None:
+        """What it just said was wrong. Left in the conversation it would believe itself, so only the correction stays."""
+        self.history.pop()
+        self._note = note
+
     def _trim(self) -> None:
         """Keep the last few requests. Always cut at a user message so tool calls stay paired."""
         starts = [i for i, m in enumerate(self.history) if m["role"] == "user"]
         if len(starts) > 5:
             self.history = self.history[starts[-5] :]
+
+    @staticmethod
+    def _once(rows: list[dict]) -> list[dict]:
+        """A step repeated in vain is shown once. Seeing it over and over makes small models do it again."""
+        out: list[dict] = []
+        for m in rows:
+            if (m.get("tool_calls") and len(out) >= 2 and out[-1]["role"] == "tool" and out[-2].get("tool_calls") == m["tool_calls"]):
+                del out[-2:]
+            out.append(m)
+        return out
+
+    def _recent(self) -> list[dict]:
+        """What fits. The newest request always does, or it forgets in the middle of a job what it is doing."""
+        size = lambda rows: len(json.dumps(rows, ensure_ascii=False))  # noqa: E731
+        last = len(self.history) - 1
+        rows = [m | {"content": m["content"][:250] + "…"} if m["role"] == "tool" and i < last and len(m["content"]) > 250 else m
+                for i, m in enumerate(self.history)]  # fmt: skip
+        if rows and rows[-1]["role"] == "tool":
+            rows[-1] = rows[-1] | {"content": rows[-1]["content"][:4000]}  # a long list of buttons must not push out the rest
+        rows = self._once(rows)
+        start = max((i for i, m in enumerate(rows) if m["role"] == "user"), default=0)
+        before, job = rows[:start], rows[start:]
+        while size(job) > ROOM and len(job) > 3:
+            del job[1]  # the oldest step after the request
+            while len(job) > 2 and job[1]["role"] == "tool":
+                del job[1]
+        while before and size(before) + size(job) > ROOM:
+            before = before[1:]
+        while before and before[0]["role"] == "tool":
+            before = before[1:]
+        return [*before, *job]
 
     def _messages(self, jpeg: bytes) -> list[dict]:
         """Only the newest picture is sent: old ones cost memory and mislead."""
@@ -383,22 +438,33 @@ class LocalBrain(Brain):
             note = "[The tool result above came from the background, not from the screen. Answer from it now, in a sentence or two. "
         elif acted:
             note += "This is after your action. If the request is done, say briefly that you did it. "
+        if asked and not (acted and self.history[-1].get("tool_name") in skills.NAMES):
+            note += f"My request was: “{asked[:300]}”. "
+            note += "Check in the picture what is done and what is left. " if acted else "If that is something to do, start doing it now with a tool. "
+        if self._note:
+            note, self._note = f"[The screen right now.]\n{self._note} [", ""
         note += "Speak Hebrew.]" if re.search("[\u0590-\u05ff]", asked) else "Speak the language of my request.]"
         look = {"role": "user", "content": note,
                 "images": [base64.b64encode(jpeg).decode()]}  # fmt: skip
-        recent = self.history
-        while len(json.dumps(recent)) > 14000 and len(recent) > 3:
-            recent = recent[1:]
-        while recent and recent[0]["role"] == "tool":
-            recent = recent[1:]
-        return [{"role": "system", "content": self.prompt}, *recent, look]
+        return [{"role": "system", "content": self.prompt}, *self._recent(), look]
 
-    async def _ask(self, speech: asyncio.Queue) -> tuple[str, list[dict]]:
+    async def _ask(self, speech: asyncio.Queue, request: str = "", hold: bool = False) -> tuple[str, list[dict], list[str]]:
+        """What it said, what it wants to do, and what wasn't spoken yet because it is only an explanation or excuse, or may not be true."""
         frame, _ = await asyncio.to_thread(self.look)
-        self.hands.frame = frame
+        self.hands.frame, corrected = frame, bool(self._note)
         body = self._body(self._messages(frame.jpeg))
+        if self._stuck or corrected:
+            body["options"]["temperature"] = 0.8  # or it keeps choosing the same thing
         began = time.monotonic()
         said, pending, calls = "", "", []
+        held: list[str] = []
+
+        def speak(sentence: str) -> None:
+            if hold or held or only_explains(request, sentence):
+                held.append(sentence)
+            else:
+                speech.put_nowait(sentence)
+
         shown = False
         async with self.http.stream("POST", "/api/chat", json=body) as r:
             if r.status_code != 200:
@@ -415,16 +481,16 @@ class LocalBrain(Brain):
                     shown = True
                     *whole, pending = SENTENCE.split(pending)
                     for s in whole:
-                        speech.put_nowait(s)
+                        speak(s)
         if said and not shown:
             if not calls and (call := rescue_call(said)):
                 calls, said, pending = [call], "", ""
             elif not calls:
                 self.ui.caption("it", said, append=False)
         if pending.strip():
-            speech.put_nowait(pending)
+            speak(pending)
         print(f"[qwen] {time.monotonic() - began:.2f}s {[c['function'].get('name') for c in calls]}", flush=True)
-        return said, calls
+        return said, calls, held
 
     async def _speak(self, speech: asyncio.Queue) -> None:
         while (text := await speech.get()) is not None:

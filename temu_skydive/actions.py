@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import subprocess
 import threading
 import time
@@ -11,7 +12,7 @@ import webbrowser
 from contextlib import contextmanager
 from typing import Protocol
 
-from . import apps, guard, skills, uia, win
+from . import apps, guard, screen, skills, uia, win
 from .config import log_action
 from .screen import Frame
 
@@ -19,8 +20,9 @@ APPROVAL_SECONDS = 30
 TAKEOVER_SECONDS = 120
 LOADING_SECONDS = 15  # how long a new app gets to show its window
 ALONGSIDE = 30  # seconds after its last action in which it still counts as busy in its own window
-HANDS_ON = {"click", "type_text", "press_keys", "scroll", "drag", "open_app", "open_url"}
+HANDS_ON = {"click", "type_text", "press_keys", "scroll", "drag", "open_app", "open_url", "open_settings"}
 
+SETTINGS_APP = {"applicationframehost.exe", "systemsettings.exe"}
 BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe", "zen.exe"}
 
 
@@ -57,6 +59,19 @@ def _tool(name: str, text: str, required: list[str], /, **props) -> dict:
     return {"name": name, "description": text, "parameters": schema}
 
 
+# What people call it: the page's address in Windows.
+SETTINGS_PAGES = {
+    "home": "", "display": "display", "night light": "nightlight", "refresh rate": "display-advanced", "sound": "sound",
+    "microphone": "sound-defaultinputproperties", "app volume": "apps-volume", "notifications": "notifications", "power": "powersleep",
+    "storage": "storagesense", "bluetooth": "bluetooth", "printers": "printers", "mouse": "mousetouchpad", "touchpad": "devices-touchpad",
+    "keyboard": "easeofaccess-keyboard", "wifi": "network-wifi", "network": "network-status", "vpn": "network-vpn",
+    "wallpaper": "personalization-background", "colors": "colors", "lock screen": "lockscreen", "taskbar": "taskbar", "themes": "themes",
+    "installed apps": "appsfeatures", "default apps": "defaultapps", "startup apps": "startupapps", "accounts": "yourinfo",
+    "date and time": "dateandtime", "language": "regionlanguage", "game mode": "gaming-gamemode", "game bar": "gaming-gamebar",
+    "graphics": "display-advancedgraphics", "microphone privacy": "privacy-microphone", "camera privacy": "privacy-webcam",
+    "windows update": "windowsupdate", "about this pc": "about", "text size": "easeofaccess-display", "troubleshoot": "troubleshoot",
+}  # fmt: skip
+
 TOOLS = [
     _tool("click", "Click something on screen.", ["target", "x", "y"],
           target=_p("string", "The visible label or a short description of what you click, e.g. 'Save button'"),
@@ -81,6 +96,10 @@ TOOLS = [
           action=_p("string", "What to do", enum=["lock", "sleep", "restart", "shutdown"])),
     _tool("open_url", "Open a web page, behind the game if they are in one. Only when they ask for a page or a task needs a website, never to look something up.", ["url"],
           url=_p("string", "Full http or https address")),
+    _tool("open_settings", "Open Windows Settings at the right page. The first step for anything about Windows itself.", ["page"],
+          page=_p("string", "The page", enum=list(SETTINGS_PAGES))),
+    _tool("dark_mode", "Turn Windows dark mode on or off, right away and in the background.", ["on"], on=_p("boolean", "False for light mode")),
+    _tool("screenshot", "Save a screenshot of the screen in the Pictures folder.", []),
     _tool("read_window", "List the buttons, links and fields of the active window with exact positions. "
           "Use when the picture is too small to read or a click missed.", []),
     _tool("look_at_screen", "Choose which monitor you see. Normally you follow the user's active window; use this when "
@@ -469,6 +488,8 @@ class Hands:
         focus = self.reader.focused()
         if refusal := guard.text_refusal(text, focus.password):
             raise Refused(refusal)
+        if focus.name and focus.kind in uia.PRESSABLE - {"combobox"}:
+            raise Refused(f"the focus is on the {focus.kind} “{focus.name[:60]}”, not on a text field. Click the field first, then type.")
         process, title = win.process_of(hwnd), win.title_of(hwnd)
         if "\n" in text and guard.is_terminal(process, title):
             raise Refused("don't put line breaks in terminal text. Type one command, then press enter.")
@@ -612,16 +633,40 @@ class Hands:
         if not url.lower().startswith(("http://", "https://")):
             raise Refused("only http and https addresses can be opened.")
         if self.in_game or self._apart:
-            return self._page_behind(url)
+            return self._page_behind(lambda: webbrowser.open(url), BROWSERS)
         before = self.user_window, win.title_of(self.user_window)
         webbrowser.open(url)
         return "Page opened." if self._changed(before, 6) else "Asked the browser to open it; nothing visible yet."
 
-    def _page_behind(self, url: str) -> str:
+    def do_open_settings(self, page: str = "home") -> str:
+        want = " ".join(str(page).lower().replace("_", " ").replace("-", " ").split())
+        close = difflib.get_close_matches(want, SETTINGS_PAGES, 1, 0.7) or [p for p in SETTINGS_PAGES if p in want][:1]
+        if want and not close:
+            raise Refused(f"there is no page called “{page}”. Pages: {', '.join(SETTINGS_PAGES)}.")
+        at = close[0] if close else "home"
+        launch = lambda: os.startfile(f"ms-settings:{SETTINGS_PAGES[at]}")  # noqa: E731, S606
+        if self.in_game or self._apart:
+            return self._page_behind(launch, SETTINGS_APP)
+        before = self.user_window, win.title_of(self.user_window)
+        launch()
+        self._changed(before, 4)  # it may have been open already, on another page
+        return f"Settings is open at {at}. Nothing is changed yet: find the control in the picture and click it."
+
+    def do_dark_mode(self, on=True) -> str:
+        dark = str(on).lower() in ("true", "yes", "on", "1")
+        win.dark_mode(dark)
+        return f"Windows is in {'dark' if dark else 'light'} mode now."
+
+    def do_screenshot(self) -> str:
+        path = screen.save_picture(self.view_rect())
+        return f"Saved the screenshot as {path.name} in Pictures, Screenshots."
+
+    def _page_behind(self, launch, owners: set[str]) -> str:
         if self.in_game and win.exclusive():
             self._respect_game()
         theirs, before = win.foreground(), dict(win.windows())
-        webbrowser.open(url)
+        open_already = next((h for h in before if h != theirs and owners is SETTINGS_APP and win.process_of(h).lower() in owners), 0)
+        launch()
         mine, end, settled = 0, time.monotonic() + 8, 0.0
         while time.monotonic() < end and not (settled and time.monotonic() > settled):
             self._sleep(0.02)
@@ -629,14 +674,15 @@ class Hands:
             if now and now != theirs and not win.is_ours(now):
                 mine = now
                 win.focus(theirs)
-            mine = mine or next((h for h, t in win.windows() if h != theirs and before.get(h) != t and win.process_of(h).lower() in BROWSERS), 0)
+            mine = mine or next((h for h, t in win.windows() if h != theirs and before.get(h) != t and win.process_of(h).lower() in owners), 0)
             if mine and not settled:
                 settled = time.monotonic() + 1  # it may push itself forward once more
+        mine = mine or open_already  # Settings keeps its title whichever page it shows
         if not mine:
-            return "Asked the browser to open it; nothing visible yet."
+            return "Asked Windows to open it; nothing visible yet."
         win.show_behind(mine)
         self._work, self._apart, self._field, self._acted = mine, True, None, time.monotonic()
-        return "The page is open behind the user's window. Your next picture shows it, and you can work in it there."
+        return "It is open behind the user's window. Your next picture shows it, and you can work in it there."
 
     def _changed(self, before: tuple[int, str], seconds: float) -> bool:
         end = time.monotonic() + seconds
@@ -786,6 +832,23 @@ class Hands:
         else:
             raise Refused("say 'next', a monitor number, or 'back'.")
         return f"Now looking at screen {self._screen + 1} of {n}. Say 'look at my active screen' to follow your windows again."
+
+    def near(self, args: dict) -> str:
+        """The controls a missed click most likely meant."""
+        px, py = self._point(args["x"], args["y"])
+        target = str(args.get("target", ""))
+        things = [e for e in self.reader.elements(self.window, 1.5) if e.name and e.kind != "document"]
+        reach = max(self.frame.width, 1)
+        best = sorted(things, key=lambda e: e.distance(px, py) / reach - uia.similarity(target, e.name))[:6]
+        spots = [(e, *self.frame.to_model(*e.center)) for e in best]
+        return "; ".join(f"{e.kind} “{e.name[:50]}” x={x} y={y}" for e, x, y in spots if 0 <= x <= 1000 and 0 <= y <= 1000)
+
+    def fields(self) -> str:
+        """Where it could type."""
+        if not self.frame or not self.frame.width:
+            return ""
+        spots = [(e.name[:50] or "no name", *self.frame.to_model(*e.center)) for e in self.reader.elements(self.window, 1.5) if e.kind == "field" and not e.password]
+        return "; ".join(f"“{n}” x={x} y={y}" for n, x, y in spots[:8] if 0 <= x <= 1000 and 0 <= y <= 1000)
 
     def do_read_window(self) -> str:
         if self.frame is None or not self.frame.width:

@@ -11,7 +11,7 @@ from websockets.exceptions import ConnectionClosed
 
 from . import guard, skills
 from .actions import TOOLS
-from .brain import Brain, promises_more
+from .brain import CHECK, DO_IT, OWN_LOOKUP, Brain, only_explains, promises_more, unproven
 from .config import MODELS, get_api_key
 
 
@@ -48,6 +48,8 @@ def same_action(done: tuple | None, name: str, args: dict) -> bool:
 
 
 class GeminiBrain(Brain):
+    _search = True  # offer Google Search
+    _told, _heard = False, ""  # told to act instead of explaining, and the last thing the user said
     _job, _request, _stalled, _calls, _leave_by = False, "", 0.0, None, 0.0
     lookup = "Use the weather tool for weather and Google Search for everything else. Use web_search and\n  read_page only if Google Search didn't answer it."
 
@@ -63,7 +65,7 @@ class GeminiBrain(Brain):
         return types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             system_instruction=self.prompt,
-            tools=[types.Tool(google_search=types.GoogleSearch()), types.Tool(function_declarations=fns)],
+            tools=[*([types.Tool(google_search=types.GoogleSearch())] if self._search else []), types.Tool(function_declarations=fns)],
             media_resolution=types.MediaResolution.MEDIA_RESOLUTION_HIGH,
             speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(prebuilt_voice_config=voice)),
             input_audio_transcription=types.AudioTranscriptionConfig(),
@@ -100,6 +102,11 @@ class GeminiBrain(Brain):
             if kind == "key":
                 self.ui.problem("Google refused the API key. Check it in settings.")
                 return
+            if kind == "quota" and self._search:
+                # Google Search has its own small allowance, and once it is gone every connection that offers it is refused.
+                self._search, self.lookup, handle = False, OWN_LOOKUP, None
+                print("out of quota, trying again without Google Search", flush=True)
+                continue
             if kind in ("quota", "model"):
                 models.pop(0)
                 handle = None
@@ -122,6 +129,9 @@ class GeminiBrain(Brain):
         self._stalled = 0.0  # when it was cut off in the middle, 0 while all is well
         self._lost = ""  # the result of a step it never got to hear about
         self._row = self._nudges = 0  # reminders since its last step, and in the whole job
+        self._why = ""  # said instead of the usual reminder
+        self._steps.clear()
+        self._last_step, self._checked = "", False
         self._words = ""  # what was said when it was cut off
 
     def working(self) -> bool:
@@ -136,6 +146,15 @@ class GeminiBrain(Brain):
             return
         if silent or promises_more(said):
             self._job, self._stalled = True, time.monotonic()
+            return
+        if not self._told and only_explains(self._request if self._job else self._heard, said):
+            self._told = True
+            self._new_job(self._request if self._job else self._heard)
+            self._stalled, self._why = time.monotonic() - STALL, DO_IT
+            return
+        if self._job and not self._checked and unproven(self._request, self._last_step, said):
+            self._checked = True
+            self._stalled, self._why = time.monotonic() - STALL, CHECK
             return
         self._finished()
         self.replied(said)
@@ -175,6 +194,8 @@ class GeminiBrain(Brain):
             note += ("Look at the picture to see what is already done and never repeat a step that went through. If the user "
                      "just told you to stop or changed the plan, follow that. Otherwise carry on now until it is done. If it "
                      "is already done, say so in a few words.]")  # fmt: skip
+            if self._why:
+                note, self._why = f"{self._why} The request was: “{self._request[:500]}”", ""
             print(f"carrying on after a stop ({self._nudges})", flush=True)
             self._stalled, self._lost, self._words = 0.0, "", ""
             self.state("thinking")
@@ -246,6 +267,7 @@ class GeminiBrain(Brain):
                 if await self.quick(text):
                     continue
             self._new_job(text)
+            self._told, self._heard = False, text
             self.state("thinking")
             await self._see(live, force=self.just_woke)
             self.just_woke = False
@@ -338,7 +360,9 @@ class GeminiBrain(Brain):
                     piece = c.input_transcription.text
                     self.ui.caption("you", piece, append=last == "you")
                     heard = heard + piece if last == "you" else piece
-                    last = "you"
+                    if last != "you":
+                        self._told = False
+                    last, self._heard = "you", heard
                     if self._stalled:
                         self._words = heard
                     self.hearing()

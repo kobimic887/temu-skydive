@@ -122,6 +122,7 @@ To publish an update, raise `__version__` in `temu_skydive/__init__.py`, commit,
     uv sync --extra local
     .venv\Scripts\python -m pytest
     .venv\Scripts\python tests\simulate.py gemini    # or local: real model, make-believe desktop
+    .venv\Scripts\python tests\hard.py gemini        # or 4b, 8b: harder jobs, to compare how clever a brain is
 
 ## Credits
 

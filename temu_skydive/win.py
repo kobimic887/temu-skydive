@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import winreg
 from ctypes import wintypes as w
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -69,6 +70,7 @@ user32.GetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int]
 user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [w.HWND, ctypes.c_int, ctypes.c_ssize_t]
 user32.SetWindowDisplayAffinity.argtypes = [w.HWND, w.DWORD]
+user32.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPCWSTR, w.UINT, w.UINT, ctypes.c_void_p]
 user32.SendInput.argtypes = [w.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 kernel32.OpenProcess.restype = w.HANDLE
@@ -396,6 +398,16 @@ def show_behind(hwnd: int) -> None:
         user32.ShowWindowAsync(hwnd, 4)
         time.sleep(0.15)
     user32.SetWindowPos(w.HWND(hwnd), w.HWND(1), 0, 0, 0, 0, 0x4013)
+
+
+def dark_mode(on: bool) -> None:
+    """The same switch as in Settings, and every open app is told."""
+    key = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+        for name in ("AppsUseLightTheme", "SystemUsesLightTheme"):
+            winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(not on))
+    # to every window, WM_SETTINGCHANGE, skipping any that hang
+    user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "ImmersiveColorSet", 2, 200, None)
 
 
 def sleep_pc() -> None:

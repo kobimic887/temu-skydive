@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import io
+import os
 import struct
+import time
+import winreg
 from dataclasses import dataclass
+from pathlib import Path
 
 import mss
 from PIL import Image, ImageChops, ImageDraw
@@ -62,6 +66,33 @@ def window_picture(hwnd: int, width: int, height: int) -> Image.Image | None:
         gdi.DeleteObject(bitmap)
         gdi.DeleteDC(dc)
         user.ReleaseDC(None, screen)
+
+
+def save_picture(rect: tuple[int, int, int, int]) -> Path:
+    """Full size, where Windows keeps its own screenshots."""
+    left, top, width, height = rect
+    if width <= 0 or height <= 0:
+        raise OSError("there is no screen right now")
+    try:
+        with mss.mss() as sct:
+            shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+    except mss.ScreenShotError as e:
+        raise OSError(str(e)) from e
+    folder = pictures_folder() / "Screenshots"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / time.strftime("Skydive %Y-%m-%d %H-%M-%S.png")
+    Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").save(path)
+    return path
+
+
+def pictures_folder() -> Path:
+    """The real one, which OneDrive often moves."""
+    key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            return Path(os.path.expandvars(winreg.QueryValueEx(k, "My Pictures")[0]))
+    except OSError:
+        return Path.home() / "Pictures"
 
 
 class Camera:

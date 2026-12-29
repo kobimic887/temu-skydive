@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import io
 import re
 import threading
 import time
 from typing import Protocol
+
+from PIL import Image, ImageChops
 
 from . import apps, owner, quick, skills, win
 from .actions import Hands
@@ -17,12 +20,13 @@ from .screen import Camera, Frame, no_picture
 from .voices import windows_voice
 from .wake import Wake
 
+OWN_LOOKUP = "Use the weather tool for weather and web_search for everything else, then answer from the results."
 FOLLOW_UP, ANSWER = 10, 20  # seconds it listens without the name: after it is done, and after it asked something
 _DO = (r"(?:open|click|press|typ|search|look|find|check|try|play|send|scroll|select|pick|start|set|do|get|writ|add|turn|clos|"
-       r"switch|go(?:ing)? (?:to|back|ahead)|read|enter|fill|continu|download|pull)")  # fmt: skip
+       r"switch|messag|tell|text|mark|chang|adjust|go(?:ing)? (?:to|back|ahead)|read|enter|fill|continu|download|pull)")  # fmt: skip
 _PROMISE = re.compile(
     rf"\b(?:I'll|I will|let me|I'm going to|I am going to|(?:now|next),? I(?:'m| am)|I'm (?:now|still))\s+"
-    rf"(?:(?:now|just|then|quickly|first|also|go and)\s+)*{_DO}\w*|\b(?:one (?:moment|second|sec)|hold on)\b|"
+    rf"(?:(?:now|just|then|quickly|first|also|go and)\s+)*{_DO}\w*|^(?:now|next),? {_DO}\w*ing\b|\b(?:one (?:moment|second|sec)|hold on)\b|"
     rf"(?:^|\s)(?:אני (?:כבר )?(?:אפתח|אחפש|אבדוק|אלחץ|אשלח|אנסה|אמשיך)|תכף|רגע אחד)", re.I)  # fmt: skip
 
 
@@ -30,6 +34,57 @@ def promises_more(said: str) -> bool:
     """It ended on "now I'll open it", so it is not finished, whatever it thinks."""
     last = [s for s in re.split(r"(?<=[.!?…])\s+", said.replace("’", "'").strip()) if s]
     return bool(last) and not last[-1].endswith("?") and bool(_PROMISE.search(last[-1]))
+
+
+_WHY_NOT = re.compile(
+    r"\b(?:you(?:'ll| will)? (?:can|could|need to|have to|should|must|may|might)(?: \w+)? (?:try|go|open|click|press|use|access|check|look|find|"
+    r"change|adjust|turn|right|select|enable|disable|set|do)|try (?:using|going|opening|clicking|right|pressing|checking)|"
+    r"(?:guide|walk) you|here's how|here are the steps|guidance (?:on|with|finding)|"
+    r"I(?:'m| am) (?:not able|unable) to|I (?:can't|cannot|can not|don't have (?:the ability|access|a way))|to (?:do|change|turn|enable|set) .{2,40}, (?:go|open|click|press))"
+    r"|(?:^|\s)(?:אתה (?:יכול|צריך)|את (?:יכולה|צריכה)|אפשר ל|תוכל ל|כדי ל|אני לא יכול|אין לי אפשרות|לך ל|היכנס ל)", re.I)  # fmt: skip
+_THEIR_PART = re.compile(r"password|passcode|card number|log ?in|sign ?in|captcha|verification|סיסמ|כרטיס|להתחבר|אימות", re.I)
+_ASKS = re.compile(
+    r"\b(?:how (?:do|does|did|can|could|would|should|to|come|many|much|is|are)|how's|explain|show me (?:how|where)|teach|tell me (?:how|about|where|what|why)|where|what|what's|why|who|when|which|"
+    r"is there|is it|are there|do you|did|are you|were you)\b|(?:^|\s)(?:איך|מה|למה|איפה|מתי|מי|כמה|תסביר|תראה לי איך|האם)(?:\s|$)", re.I)  # fmt: skip
+
+
+def only_explains(request: str, said: str) -> bool:
+    """They asked for something to be done, and got instructions or an excuse instead."""
+    said = said.replace("’", "'")
+    return bool(request.strip()) and not _ASKS.search(request.replace("’", "'")) and bool(_WHY_NOT.search(said)) and not _THEIR_PART.search(said)
+
+
+DO_IT = ("[From the app, not the user: you explained or refused instead of doing it. You control this PC, so do it yourself now with "
+         "your tools and start with the first step: open_settings for anything in Windows, open_app or open_url for the rest. "
+         "Only say it can't be done after you tried.]")  # fmt: skip
+
+
+PREPARES = {"open_settings", "open_app", "open_url", "read_window", "type_text", "scroll", "look_at_screen", "wait"}  # changes nothing yet
+_ONLY_THAT = re.compile(
+    r"\W*(?:(?:please|can you|could you|now|ok|okay|hey|just|go ahead and)\W+)*(?:open|launch|start|go to|show|bring up|pull up|switch to|take me|type|write|read|scroll|"
+    r"look|check|find|search|see|wait|תפתח|פתח|תראה|תכתוב|תקרא|תגלול|תבדוק|תחפש)(?!\w)(?!.*\b(?:and|then)\b)", re.I)  # fmt: skip
+CHECK = ("[From the app, not the user: your last step only opened, read or typed something. That alone changes nothing. Look at the "
+         "picture: is what the user asked for really done? If not, do the missing step now, such as the click or Enter. If it is, "
+         "say so in a few words.]")  # fmt: skip
+
+
+def unproven(request: str, last: str, said: str) -> bool:
+    """It says the job is done, but the last thing it did can't have done it."""
+    return last in PREPARES and not said.rstrip().endswith("?") and not _ASKS.search(request) and not _ONLY_THAT.match(request)
+
+
+def same_picture(before: bytes, after: bytes) -> bool:
+    """Nothing on the screen moved, not even a small switch."""
+    if not before or not after:
+        return False
+    try:
+        a, b = (Image.open(io.BytesIO(j)).convert("L") for j in (before, after))
+    except OSError:
+        return False
+    if a.size != b.size:
+        return False
+    small = (a.width // 4, a.height // 4)
+    return ImageChops.difference(a.resize(small, Image.Resampling.BOX), b.resize(small, Image.Resampling.BOX)).getextrema()[1] <= 12
 
 
 PROMPT = """You are {name}, a voice assistant that operates this Windows PC for the user in real time.
@@ -40,8 +95,14 @@ Who is who:
 - Never call the user {name}. {user}
 
 How to work:
+- You have hands on this PC. When the user wants something done, DO it with your tools. Never answer with instructions, never
+  say you can't do it from this screen: if it isn't on the screen, open it. "I need my mouse slower" is a request to do it.
 - Act right away on clear requests, one small step at a time. After each action look at the new picture and check
-  that it worked before you go on. If it didn't, try another way. Use read_window when text is small or a click missed.
+  that it worked before you go on. If it didn't, do something different, never the same step again. Use read_window when text
+  is small, things have similar names or a click missed. Reading or finding something is not the same as clicking it.
+- Before you type, click the field. For a chat, first check that the name at the top is exactly the person they said.
+- For anything in Windows itself (mouse, display, sound, notifications, apps, Bluetooth...) start with open_settings.
+  For dark mode and screenshots use dark_mode and screenshot.
 - Coordinates go from 0 to 1000 on both axes of the latest picture: x=0 left, x=1000 right, y=0 top, y=1000 bottom.
 - You see one monitor at a time, the one with the active window. If the user asks about another screen, use look_at_screen.
 - The user can keep using the PC while you work. You press buttons and fill fields directly, without their mouse. If they
@@ -53,7 +114,7 @@ How to work:
 - Prefer the quickest route: open_app, open_url, and shortcuts like ctrl+l, ctrl+t, ctrl+f before hunting with the mouse.
   To switch, minimize or close a window use manage_window; for an exact volume use set_volume.
 - Keep going until the whole request is done, without stopping to report. Never end on what you will do next: do it. The user can change the plan at any moment; follow the newest request.
-- If they ask how to do something or where something is, use point_out and explain instead of doing it for them.
+- Only when they literally ask how to do something or where it is, use point_out and explain instead of doing it.
 
 Questions (weather, news, prices, scores, facts):
 - Look them up in the background and answer out loud in a sentence or two. The user is often in a game, so never open a
@@ -123,6 +184,8 @@ class Brain(threading.Thread):
         self.just_woke = False
         self.followups = 0  # requests since the name was last said
         self._blind = False  # there was no picture of the screen last time
+        self._steps: collections.deque[tuple] = collections.deque(maxlen=12)  # what it did lately in this job
+        self._last_step, self._stuck = "", 0  # the last tool on the screen, and how often it was repeated in vain
         self._running = 0  # tools at work right now
         self._linger = FOLLOW_UP
         self._voice_until = 0.0  # it is hearing speech right now, so don't doze
@@ -404,12 +467,44 @@ class Brain(threading.Thread):
                 print(f"no picture of the screen: {problem}", flush=True)
             return no_picture(), not was
 
+    def _advice(self, name: str, args: dict, result: dict, before: Frame | None) -> str:
+        """What the picture says about a step. Models like to believe that every click worked."""
+        if name not in ("click", "type_text", "press_keys", "scroll", "drag"):
+            return ""
+        spot = [round(float(v) / 12) if k in ("x", "y") else str(v).lower() for k, v in sorted(args.items()) if k != "target"]
+        self._steps.append((name, *spot))
+        times = self._steps.count((name, *spot))
+        self._stuck = 0
+        note = ""
+        if result["ok"] and before and before.width:
+            after, _ = self.look()
+            same_place = (after.left, after.top, after.width, after.height, after.hwnd) == (before.left, before.top, before.width, before.height, before.hwnd)
+            if same_place and same_picture(before.jpeg, after.jpeg):
+                note = " The picture looks exactly the same as before, so this probably did nothing."
+                if name == "click":
+                    near = self.hands.near(args)
+                    note += f" If you missed, these are the exact positions around there: {near}." if near else " Use read_window for exact positions."
+        if name == "type_text" and not result["ok"] and (fields := self.hands.fields()):
+            note += f" The text fields here: {fields}."
+        if name in ("click", "type_text") and times >= (2 if note or not result["ok"] else 4):
+            self._stuck = times
+            note += f" You have now done this same step {times} times. If it isn't getting you closer, stop repeating it: use read_window or go another way."
+        return note
+
     async def act(self, name: str, args: dict) -> dict:
+        before = self.hands.frame
+        if name not in skills.NAMES:
+            self._last_step = name
         self.state("searching" if name in skills.NAMES else "acting")
         started = time.monotonic()
         self._running += 1
         try:
             result = await asyncio.to_thread(self.hands.run, name, args)
+            try:
+                if note := await asyncio.to_thread(self._advice, name, args, result, before):
+                    result = result | {"result": f"{result['result']}{note}"}
+            except (TypeError, ValueError):
+                pass  # odd arguments: the tool already said so
         finally:
             self._running -= 1
         shown = "(private)" if name in apps.NAMES and result["ok"] else str(result["result"])[:160]
