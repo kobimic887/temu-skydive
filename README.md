@@ -59,7 +59,7 @@ through, so keep an eye on it around money and private chats.
   turns the microphone off, and the button on the panel turns it back on.
 - "Give me a briefing." "How's my PC doing?"
 - Turn on **Only answer when I say the name** and it sleeps until it hears the name. The listening for the name happens on
-  the PC, so nothing goes to Google before that. After an answer it stays awake for about 8 seconds for a follow-up.
+  the PC, so nothing goes to Google before that. It stays awake for the whole job, then about 10 seconds for a follow-up (20 if it asked you something).
 
 ## Only your voice
 
