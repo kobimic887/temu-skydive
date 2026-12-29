@@ -13,7 +13,7 @@ from . import apps, owner, quick, skills, win
 from .actions import Hands
 from .audio import Audio
 from .config import Settings, get_api_key
-from .screen import Camera, Frame
+from .screen import Camera, Frame, no_picture
 from .voices import windows_voice
 from .wake import Wake
 
@@ -48,6 +48,8 @@ How to work:
   are busy in another window, the picture may show only the window you are working in; carry on there.
 - Do everything in the background that can be. Music and volume always go through the music and set_volume tools, which
   never disturb a game. To find and play a specific song, open_app the music app with background true and pick it there.
+- When they ask for something while they are in a game or in another window, just do it behind that window: opening apps and
+  pages, clicking, typing, keys and scrolling all work there. Ask about taking over the screen only if a tool result says so.
 - Prefer the quickest route: open_app, open_url, and shortcuts like ctrl+l, ctrl+t, ctrl+f before hunting with the mouse.
   To switch, minimize or close a window use manage_window; for an exact volume use set_volume.
 - Keep going until the whole request is done, without stopping to report. Never end on what you will do next: do it. The user can change the plan at any moment; follow the newest request.
@@ -120,6 +122,7 @@ class Brain(threading.Thread):
         self.asleep = False
         self.just_woke = False
         self.followups = 0  # requests since the name was last said
+        self._blind = False  # there was no picture of the screen last time
         self._running = 0  # tools at work right now
         self._linger = FOLLOW_UP
         self._voice_until = 0.0  # it is hearing speech right now, so don't doze
@@ -388,7 +391,18 @@ class Brain(threading.Thread):
                     return self.camera.grab(win.window_rect(hwnd), hwnd)
                 except (OSError, ValueError):
                     pass  # fall back to what is on the monitor
-            return self.camera.grab(self.hands.view_rect())
+            for _ in range(4):  # Windows can be without a screen for a moment, and that must never end the session
+                try:
+                    found = self.camera.grab(self.hands.view_rect())
+                    self._blind = False
+                    return found
+                except (OSError, ValueError) as e:
+                    problem = e
+                    time.sleep(0.25)
+            was, self._blind = self._blind, True
+            if not was:
+                print(f"no picture of the screen: {problem}", flush=True)
+            return no_picture(), not was
 
     async def act(self, name: str, args: dict) -> dict:
         self.state("searching" if name in skills.NAMES else "acting")

@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from temu_skydive import gemini, guard, local
+from temu_skydive import actions, gemini, guard, local, screen
 from temu_skydive.brain import promises_more
 from temu_skydive.config import Settings
 from temu_skydive.screen import Frame
@@ -216,3 +216,17 @@ def test_promises():
               "I opened Chrome.", ""):  # fmt: skip
         assert not promises_more(t), t
     assert guard.calls_it_off("לא") and not guard.calls_it_off("no way dude")
+
+
+def test_a_moment_without_a_screen_never_ends_the_session(monkeypatch):
+    b = gemini.GeminiBrain(Hands(), UI(), Settings())
+    b.hands.covered_window, b.hands.view_rect = lambda: 0, lambda: (0, 0, 0, 0)  # what Windows says while a game changes resolution
+    frame, new = b.look()
+    assert frame.jpeg and not frame.width and new and not b.look()[1]
+    monkeypatch.setattr(screen.mss, "mss", lambda: (_ for _ in ()).throw(screen.mss.ScreenShotError("BitBlt failed")))
+    b.hands.view_rect = lambda: (0, 0, 100, 100)
+    assert not b.look()[0].width
+    hands = actions.Hands(UI())
+    hands.frame = frame
+    assert "no screen picture" in hands.run("read_window", {})["result"]
+    assert "no screen picture" in hands.run("click", {"target": "x", "x": 1, "y": 1})["result"]

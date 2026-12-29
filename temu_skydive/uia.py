@@ -153,7 +153,7 @@ class Reader:
             "Invoke": (10000, U.IUIAutomationInvokePattern), "Value": (10002, U.IUIAutomationValuePattern),
             "Expand": (10005, U.IUIAutomationExpandCollapsePattern),
             "Select": (10010, U.IUIAutomationSelectionItemPattern), "Toggle": (10015, U.IUIAutomationTogglePattern),
-            "Legacy": (10018, U.IUIAutomationLegacyIAccessiblePattern),
+            "Scroll": (10004, U.IUIAutomationScrollPattern), "Legacy": (10018, U.IUIAutomationLegacyIAccessiblePattern),
         }[name]  # fmt: skip
         found = e.GetCurrentPattern(number)
         return found.QueryInterface(kind) if found else None
@@ -197,6 +197,57 @@ class Reader:
     def focus_on(self, hwnd: int, e: Element) -> bool:
         return self._run(self._focus_on, hwnd, e, timeout=1.5, default=False)
 
+    def _settle(self, live) -> bool:
+        """The caret goes there, but unlike SetFocus the window stays where it is."""
+        for turn in range(20 if not live.CurrentHasKeyboardFocus else 0):
+            if turn % 5 == 0:
+                if not (old := self._pattern(live, "Legacy")):
+                    return False
+                old.Select(1)
+            time.sleep(0.1)
+            if live.CurrentHasKeyboardFocus:
+                time.sleep(0.1)
+                break
+        return bool(live.CurrentHasKeyboardFocus)
+
+    def _focus_in(self, hwnd: int, want: Element | None) -> Element:
+        if want and not ((live := self._live(hwnd, want)) and self._settle(live)):
+            return NOTHING
+        cond = self.uia.CreatePropertyCondition(30008, True)  # has the keyboard focus
+        found = self.uia.ElementFromHandle(hwnd).FindAllBuildCache(4, cond, self.cache)
+        return self._element(found.GetElement(found.Length - 1)) if found.Length else NOTHING  # the innermost one
+
+    def focus_in(self, hwnd: int, want: Element | None = None) -> Element:
+        """What keys would reach in a window that isn't active, after moving there first if asked."""
+        return self._run(self._focus_in, hwnd, want, timeout=4, default=NOTHING)
+
+    def _scroll(self, hwnd: int, x: int, y: int, direction: str, pages: int, inner: bool) -> str:
+        across = direction in ("left", "right")
+        cond = self.uia.CreatePropertyCondition(30034, True)  # can scroll
+        found = self.uia.ElementFromHandle(hwnd).FindAllBuildCache(7, cond, self.cache)
+        size = lambda e: (e.right - e.left) * (e.bottom - e.top)  # noqa: E731
+        spots = [(size(seen), i) for i in range(min(found.Length, 200)) if (seen := self._element(found.GetElement(i))).contains(x, y)
+                 and not (inner and seen.kind == "document")]
+        for _, i in sorted(spots):  # the innermost list under the point, as with a wheel
+            p = self._pattern(found.GetElement(i), "Scroll")
+            if not p or not (p.CurrentHorizontallyScrollable if across else p.CurrentVerticallyScrollable):
+                continue
+            where = lambda p=p: p.CurrentHorizontalScrollPercent if across else p.CurrentVerticalScrollPercent  # noqa: E731
+            before, step = where(), 3 if direction in ("down", "right") else 0
+            for _ in range(pages):
+                p.Scroll(*((step, 2) if across else (2, step)))
+                time.sleep(0.05)
+            for _ in range(10):
+                if abs(where() - before) > 0.01:
+                    return "yes"
+                time.sleep(0.1)
+            return "end" if (before > 99 if step else before < 1) else "no"
+        return "no"
+
+    def scroll(self, hwnd: int, x: int, y: int, direction: str, pages: int, inner: bool = False) -> str:
+        """Without the wheel: 'yes', 'end' (it can't go further) or 'no'. inner: only a list or pane, not the whole page."""
+        return self._run(self._scroll, hwnd, x, y, direction, pages, inner, timeout=4, default="no")
+
     def _write(self, hwnd: int, e: Element, text: str, post) -> str:
         live = self._live(hwnd, e)
         box = live and self._pattern(live, "Value")
@@ -205,16 +256,7 @@ class Reader:
         before = box.CurrentValue or ""
         if post:  # web pages only notice real typing
             there = bool(live.CurrentHasKeyboardFocus)  # then the caret is already where they or we left it
-            for turn in range(20 if not there else 0):
-                if turn % 5 == 0:
-                    if not (old := self._pattern(live, "Legacy")):
-                        return "no"
-                    old.Select(1)  # the caret goes there, but unlike SetFocus the window stays where it is
-                time.sleep(0.1)
-                if live.CurrentHasKeyboardFocus:
-                    time.sleep(0.1)
-                    break
-            if not live.CurrentHasKeyboardFocus:
+            if not self._settle(live):
                 return "no"  # it would end up somewhere else
             post(hwnd, text, not there and bool(before))
         else:

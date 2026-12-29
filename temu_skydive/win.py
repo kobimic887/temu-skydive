@@ -317,10 +317,10 @@ def covered(hwnd: int) -> bool:
 
 
 def is_chromium(hwnd: int) -> bool:
-    """Browsers, and apps made of web pages such as Discord."""
+    """Browsers, Firefox too, and apps made of web pages such as Discord. They take keys and clicks while covered."""
     buf = ctypes.create_unicode_buffer(64)
     user32.GetClassNameW(hwnd, buf, 64)
-    return buf.value.startswith("Chrome_WidgetWin")
+    return buf.value.startswith(("Chrome_WidgetWin", "MozillaWindowClass"))
 
 
 def post_text(hwnd: int, text: str, at_end: bool = False) -> None:
@@ -332,6 +332,41 @@ def post_text(hwnd: int, text: str, at_end: bool = False) -> None:
     data = text.encode("utf-16-le")
     for i in range(0, len(data), 2):
         user32.PostMessageW(hwnd, 0x0102, int.from_bytes(data[i : i + 2], "little"), 1)
+
+
+def _post(hwnd: int, message: int, wparam: int, lparam: int) -> None:
+    if not user32.PostMessageW(w.HWND(hwnd), message, w.WPARAM(wparam), w.LPARAM(lparam)):
+        raise OSError("the window didn't take it")
+
+
+def post_key(hwnd: int, name: str, times: int = 1) -> None:
+    """One key for a browser-like window that isn't active."""
+    vk = VK[name]
+    far = name in ("home", "end", "pageup", "pagedown", "left", "right", "up", "down", "insert", "delete")
+    info = 1 | user32.MapVirtualKeyW(vk, 0) << 16 | far << 24
+    for _ in range(times):
+        _post(hwnd, 0x0100, vk, info)
+        _post(hwnd, 0x0101, vk, info | 0xC0000000)
+        time.sleep(0.03)
+
+
+def post_click(hwnd: int, x: int, y: int, count: int = 1) -> None:
+    """A left click for a browser-like window that isn't active. The pointer stays where it is."""
+    p = w.POINT(x, y)
+    user32.ScreenToClient(w.HWND(hwnd), ctypes.byref(p))
+    spot = (p.y & 0xFFFF) << 16 | (p.x & 0xFFFF)
+    _post(hwnd, 0x0200, 0, spot)
+    time.sleep(0.05)
+    for i in range(count):
+        _post(hwnd, 0x0203 if i == 1 else 0x0201, 1, spot)
+        _post(hwnd, 0x0202, 0, spot)
+
+
+def exclusive() -> bool:
+    """A game that owns the whole screen, and would be minimized if anything came in front of it for a moment."""
+    state = ctypes.c_int()
+    failed = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state))
+    return bool(failed) or state.value == 3
 
 
 def windows() -> list[tuple[int, str]]:

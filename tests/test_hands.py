@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from temu_skydive import actions, skills, uia, win
+from temu_skydive import actions, skills, uia, volume, win
 from temu_skydive.screen import Frame
 
 SEND = uia.Element("Send", "button", 900, 900, 980, 940)
@@ -27,7 +27,9 @@ class FakeFace:
 
 class FakeReader:
     def __init__(self, items):
+        items = [*items, uia.Element("Song row", "list item", 100, 150, 400, 190)]
         self.items, self.focus = items, uia.NOTHING
+        self.scrolled = "no"
         self.direct, self.wrote, self.pressed, self.written = False, "yes", [], []
 
     def elements(self, hwnd, timeout=1):
@@ -50,6 +52,12 @@ class FakeReader:
     def focus_on(self, hwnd, e):
         return True
 
+    def focus_in(self, hwnd, want=None):
+        return want or self.focus
+
+    def scroll(self, hwnd, x, y, direction, pages, inner=False):
+        return "no" if inner else self.scrolled
+
 
 @pytest.fixture
 def rig(monkeypatch, tmp_path):
@@ -61,7 +69,9 @@ def rig(monkeypatch, tmp_path):
         "process_of": lambda h: state["process"], "outranks_us": lambda h: state.get("admin", False),
         "fullscreen": lambda h: state.get("game", False), "cursor_pos": lambda: (0, 0),
         "focus": lambda h: bool(state.update(hwnd=h) or done.append(("focus", h)) or True), "user_idle": lambda: state.get("idle", 9),
-        "window_at": lambda x, y: state.get("under", state["hwnd"]), "usable": bool, "is_chromium": lambda h: False,
+        "window_at": lambda x, y: state.get("under", state["hwnd"]), "usable": bool, "is_chromium": lambda h: state.get("web", False),
+        "exclusive": lambda: state.get("exclusive", True), "post_key": lambda h, k, n=1: done.append(("key", h, k, n)),
+        "post_click": lambda h, x, y, n=1: done.append(("post", h, x, y, n)),
         "switching": lambda: state.get("switching", False), "covered": lambda h: True,
         "windows": lambda: state.get("windows", []), "show_behind": lambda h: done.append(("behind", h)),
         "move_to": lambda x, y: done.append(("move", x, y)), "click": lambda b, n: done.append(("click", b, n)),
@@ -412,3 +422,115 @@ def test_the_taskbar_still_brings_things_forward(rig):
     hands.reader.direct, hands.reader.items = True, [uia.Element("Notes", "button", 500, 500, 600, 540)]
     hands.reader.press = lambda *a: bool(state.update(hwnd=99)) or True
     assert hands.run("click", {"target": "Notes", "x": 550, "y": 520})["ok"] and state["hwnd"] == 99
+
+
+@pytest.fixture
+def behind(rig):
+    """In a game, working in Spotify behind it."""
+    hands, face, done, state = rig
+    state.update(game=True, web=True, title="Spotify", process="Spotify.exe", windows=[(77, "Game"), (99, "Spotify Premium")])
+    hands._apps = {"Spotify": "s"}
+    hands.watch()
+    assert hands.run("open_app", {"name": "Spotify"})["ok"]
+    hands.frame = Frame(b"", 0, 0, 1000, 1000, 99)
+    done.clear()
+    return rig
+
+
+def test_search_and_play_a_song_behind_a_game(behind):
+    hands, face, done, _ = behind
+    assert hands.run("click", {"target": "Search", "x": 200, "y": 120})["ok"]
+    assert hands.run("type_text", {"text": "one more time"})["ok"]
+    assert hands.run("press_keys", {"keys": "enter"})["ok"]
+    assert hands.run("click", {"target": "first song", "x": 500, "y": 500, "count": 2})["ok"]
+    assert hands.run("scroll", {"direction": "down", "x": 200, "y": 160})["ok"]
+    assert hands.reader.written == ["one more time"] and not face.asked
+    assert done == [("key", 99, "enter", 1), ("post", 99, 500, 500, 2), ("key", 99, "pagedown", 1)]  # no mouse, no keyboard, no window change
+
+
+@pytest.mark.parametrize("reply", [None, True])
+def test_sending_behind_a_game_still_asks(behind, reply):
+    hands, face, done, state = behind
+    state.update(title="Maya - Discord", process="Discord.exe")
+    hands.reader.focus = uia.Element("Message Maya", "field", 0, 0, 9, 9)
+    face.reply = reply and (lambda: hands.answer(True))
+    r = hands.run("press_keys", {"keys": "enter"})
+    assert face.asked and r["ok"] == bool(reply) and done == ([("key", 99, "enter", 1)] if reply else [])
+
+
+def test_keys_behind_a_game_need_to_know_what_they_reach(behind):
+    hands, face, done, _ = behind
+    assert "full-screen game" in hands.run("press_keys", {"keys": "enter"})["result"]
+    hands.reader.focus = uia.Element("Buy now", "other", 0, 0, 9, 9)
+    hands._wants_screen = 0
+    assert not hands.run("press_keys", {"keys": "space"})["ok"] and face.asked and not done
+
+
+def test_right_clicks_and_shortcuts_never_go_to_the_game(behind):
+    hands, _, done, _ = behind
+    hands.reader.focus = SEARCH
+    for name, args in (("press_keys", {"keys": "ctrl+l"}), ("click", {"target": "x", "x": 5, "y": 5, "button": "right"})):
+        hands._wants_screen = 0
+        assert "full-screen game" in hands.run(name, args)["result"]
+    assert not done
+
+
+def test_a_risky_click_without_a_label_works_once_approved(behind):
+    hands, face, done, _ = behind
+    face.reply = lambda: hands.answer(True)
+    assert hands.run("click", {"target": "Send", "x": 500, "y": 500})["ok"] and face.asked and done == [("post", 99, 500, 500, 1)]
+
+
+def test_other_apps_scroll_behind_a_game_too(behind):
+    hands, _, done, state = behind
+    state["web"], hands.reader.scrolled = False, "yes"
+    assert hands.run("scroll", {"direction": "down", "x": 500, "y": 500})["ok"] and not done
+
+
+def test_pages_and_new_apps_open_behind_a_borderless_game(rig, monkeypatch):
+    hands, _, done, state = rig
+    state.update(game=True, exclusive=False, process="firefox.exe", windows=[(77, "Game")])
+    hands.watch()
+
+    def appear(*_a):
+        state.update(hwnd=88, windows=[(88, "Spotify"), (77, "Game")])  # it pushes itself in front
+
+    monkeypatch.setattr(actions.webbrowser, "open", appear)
+    r = hands.run("open_url", {"url": "https://example.com"})
+    assert r["ok"] and "behind" in r["result"] and state["hwnd"] == 77 and hands.window == 88
+    state.update(windows=[(77, "Game")])
+    hands._apps = {"Spotify": "s"}
+    monkeypatch.setattr(actions, "LOADING_SECONDS", 1)
+    monkeypatch.setattr(actions.subprocess, "Popen", appear)
+    r = hands.run("open_app", {"name": "Spotify"})
+    assert r["ok"] and state["hwnd"] == 77 and hands.window == 88
+
+
+def test_one_apps_volume(monkeypatch):
+    class One:
+        def __init__(self):
+            self.v, self.m = 0.8, 0
+
+        def GetMasterVolume(self):
+            return self.v
+
+        def SetMasterVolume(self, v, _):
+            self.v = v
+
+        def GetMute(self):
+            return self.m
+
+        def SetMute(self, m, _):
+            self.m = int(m)
+
+    every = {"spotify": [One(), One()], "msedge": [One()], "cs2": [One()]}
+    monkeypatch.setattr(volume, "apps", lambda: every)
+    run = lambda **a: skills.Skills.set_volume(None, **a)  # noqa: E731
+    assert "spotify 30%" in run(percent="30", app="Spotify") and [o.v for o in every["spotify"]] == [0.3, 0.3]
+    assert "msedge 70%" in run(percent="-10", app="Edge")
+    assert "(muted)" in run(percent="mute", app="spotify") and "(muted)" not in run(percent="40%", app="spotify")
+    monkeypatch.setattr(win, "foreground", lambda: 5)
+    monkeypatch.setattr(win, "fullscreen", lambda h: True)
+    monkeypatch.setattr(win, "process_of", lambda h: "cs2.exe")
+    assert "cs2 20%" in run(percent="20", app="the game")
+    assert run(percent="5", app="Discord").startswith("NOT done") and every["cs2"][0].v == 0.2

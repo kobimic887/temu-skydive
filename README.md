@@ -100,8 +100,10 @@ that it uses the WhatsApp app on your screen.
 
 Music, volume, weather, news, mail and reminders all work in the background, without touching the game. "Pause", "next song"
 and "what's playing" work with Spotify, browsers and anything else that shows up in Windows' own media controls. If the app it
-needs is already open, it works in it behind the game. Starting a new app, or anything else that needs the screen, could pull you
-out of the game, so it asks first and only goes ahead on your own "yes". Pages that only work in a browser are read in a hidden one. Use the Gemini brain while gaming: Qwen shares the graphics card
+needs is already open, it works in it behind the game. If you ask for an app or page that isn't open, it opens behind the game (you may
+notice a flicker). A game in exclusive full screen would be minimized by that, so there it asks first, as it does for anything
+that really needs the screen, such as shortcuts and right clicks. Clicks, typing, Enter and scrolling work behind the game in
+browsers and in apps like Spotify and Discord. You can also set the volume of one app or only the game: "Spotify to 30". Pages that only work in a browser are read in a hidden one. Use the Gemini brain while gaming: Qwen shares the graphics card
 with the game. In full-screen games a double Esc only stops it while it is controlling the PC, since Esc is the menu key.
 
 ## Good to know

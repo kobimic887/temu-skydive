@@ -29,7 +29,9 @@ TOOLS = [
     _tool("music", "Control the music or video that is playing in any app, also during a game. Always use this for play, pause, "
           "skip and what's playing, never keys or the app's window.", ["action"],
           action="'play' (resume), 'pause', 'next', 'previous' or 'now_playing'", app="Only if they name one, e.g. 'Spotify'"),
-    _tool("set_volume", "Set the PC's volume, or read it.", [], percent="'0' to '100', or '+10' / '-10' to change it. Empty to read it"),
+    _tool("set_volume", "Set or read the volume of the PC, or of one app or the game only. Works during a game.", [],
+          percent="'0' to '100', '+10' / '-10' to change it, 'mute' or 'unmute'. Empty to read it",
+          app="Only if they mean one app: its name, 'game' for the game they are in, or 'list' for every app with sound"),
     _tool("pc_status", "The time, and how this PC is doing: processor, memory, graphics card, disk, battery.", []),
 ]  # fmt: skip
 NAMES = {t["name"] for t in TOOLS} | apps.NAMES
@@ -210,8 +212,13 @@ class Skills(web.Web):
     def music(self, action: str, app: str = "") -> str:
         return music.control(str(action), str(app))
 
-    def set_volume(self, percent: str = "") -> str:
-        text = str(percent).strip().rstrip("%")
+    def set_volume(self, percent: str = "", app: str = "") -> str:
+        text = str(percent).strip().lower().rstrip("%")
+        if app := str(app).strip():
+            return volume.for_app(app, text)
+        if text in ("mute", "unmute"):
+            volume.mute(text == "mute")
+            return "The PC is muted." if text == "mute" else f"The PC is unmuted, at {volume.get()}%."
         if text:
             level = volume.get() + int(float(text)) if text[0] in "+-" else int(float(text))
             volume.put(max(0, min(level, 100)))

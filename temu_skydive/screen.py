@@ -8,7 +8,7 @@ import struct
 from dataclasses import dataclass
 
 import mss
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,15 @@ class Frame:
 
     def to_model(self, px: int, py: int) -> tuple[int, int]:
         return round((px - self.left) * 1000 / self.width), round((py - self.top) * 1000 / self.height)
+
+
+def no_picture() -> Frame:
+    """Stands in while Windows has no screen to show: a game changing resolution, a locked PC, a monitor waking up."""
+    img = Image.new("RGB", (640, 360), "black")
+    ImageDraw.Draw(img).text((40, 160), "The screen can't be seen right now. Wait a moment.", "white")
+    buf = io.BytesIO()
+    img.save(buf, "JPEG")
+    return Frame(buf.getvalue(), 0, 0, 0, 0)
 
 
 def window_picture(hwnd: int, width: int, height: int) -> Image.Image | None:
@@ -65,13 +74,18 @@ class Camera:
     def grab(self, rect: tuple[int, int, int, int], hwnd: int = 0) -> tuple[Frame, bool]:
         """Returns the frame and whether it visibly differs from the previous one."""
         left, top, width, height = rect
+        if width <= 0 or height <= 0:
+            raise OSError("there is no screen right now")
         if hwnd:
             img = window_picture(hwnd, width, height)
             if img is None:
                 raise OSError("this window can't be seen while it is covered")
         else:
-            with mss.mss() as sct:
-                shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+            try:
+                with mss.mss() as sct:
+                    shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+            except mss.ScreenShotError as e:
+                raise OSError(str(e)) from e
             img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         if img.width > self._max:
             img = img.resize((self._max, round(img.height * self._max / img.width)), Image.Resampling.LANCZOS)

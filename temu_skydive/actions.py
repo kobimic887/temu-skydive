@@ -21,6 +21,8 @@ LOADING_SECONDS = 15  # how long a new app gets to show its window
 ALONGSIDE = 30  # seconds after its last action in which it still counts as busy in its own window
 HANDS_ON = {"click", "type_text", "press_keys", "scroll", "drag", "open_app", "open_url"}
 
+BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe", "zen.exe"}
+
 
 class Stopped(Exception):
     pass
@@ -77,7 +79,7 @@ TOOLS = [
           name=_p("string", "Part of the window's title. Empty means the active one")),
     _tool("pc_power", "Lock the PC, or put it to sleep, restart it or shut it down.", ["action"],
           action=_p("string", "What to do", enum=["lock", "sleep", "restart", "shutdown"])),
-    _tool("open_url", "Open a web page in front of the user. Only when they ask to open or see a page, never to look something up.", ["url"],
+    _tool("open_url", "Open a web page, behind the game if they are in one. Only when they ask for a page or a task needs a website, never to look something up.", ["url"],
           url=_p("string", "Full http or https address")),
     _tool("read_window", "List the buttons, links and fields of the active window with exact positions. "
           "Use when the picture is too small to read or a click missed.", []),
@@ -306,7 +308,7 @@ class Hands:
         win.focus(theirs)
 
     def _point(self, x, y) -> tuple[int, int]:
-        if self.frame is None:
+        if self.frame is None or not self.frame.width:
             raise Refused("no screen picture yet, try again in a second.")
         return self.frame.to_pixels(float(x), float(y))
 
@@ -390,7 +392,7 @@ class Hands:
             what = f"Click “{(label or target)[:80]}”"
             self._approve(what, self._context(title), reason)
             if win.title_of(hwnd) != title or look().name != before or (
-                behind and found not in self.reader.elements(hwnd, 1.5)
+                behind and found and found not in self.reader.elements(hwnd, 1.5)
             ):
                 raise Refused("the screen changed while waiting for approval. Look again and ask again.")
         self._check()
@@ -405,6 +407,11 @@ class Hands:
             self._sleep(0.3)
             return f"Clicked {name}. If nothing changed, click it once more and the real mouse is used."
         self._pressed = ()
+        if button == "left" and self._quietly(hwnd):
+            win.post_click(hwnd, px, py, count)
+            self.face.pulse()
+            self._sleep(0.4)
+            return f"Clicked {name} in the background. Check in the picture that it worked."
         with self._borrow(hwnd, mouse=True):
             if win.window_at(px, py) != hwnd:
                 raise Refused("something else is in front of that now. Look again.")
@@ -415,6 +422,10 @@ class Hands:
             self._sleep(0.15)
         self._sleep(0.2)
         return f"Clicked {name}."
+
+    def _quietly(self, hwnd: int) -> bool:
+        """Can it get clicks and keys while the user is in another window? Browsers and apps like Spotify and Discord can."""
+        return self._apart and hwnd != self.user_window and win.is_chromium(hwnd)
 
     def _directly(self, hwnd: int, e: uia.Element, count: int) -> bool:
         """Through Windows instead of the mouse, so the user's pointer stays where it is."""
@@ -485,6 +496,8 @@ class Hands:
             return f"Pressed {'+'.join(names)}."
         hwnd = self.window
         times = max(1, min(int(times), 30))
+        if len(names) == 1 and self._quietly(hwnd) and (done := self._keys_behind(self._reachable(hwnd), names[0], times, sends)):
+            return done
         with self._borrow(hwnd):
             hwnd = win.foreground()
             if self._field and self._field[0] == hwnd and self._apart:
@@ -506,6 +519,33 @@ class Hands:
         self._sleep(0.3)
         return f"Pressed {'+'.join(names)}" + (f" {times} times." if times > 1 else ".")
 
+    def _keys_behind(self, hwnd: int, key: str, times: int, sends: bool) -> str:
+        """A key for our window while the user is in theirs. Empty if it isn't clear what the key would reach."""
+        theirs, title = win.foreground(), win.title_of(hwnd)
+        want = self._field[1] if self._field and self._field[0] == hwnd else None
+        focus = self.reader.focus_in(hwnd, want)
+        if focus == uia.NOTHING:
+            return ""
+        # Pages make buttons out of anything, so whatever isn't a field counts as one.
+        kind = focus.kind if focus.kind == "field" else "button"
+        reason = guard.keys_reason({key}, win.process_of(hwnd), title, focus.name, kind, str(sends).lower() == "true")
+        if reason:
+            times = 1
+            self._approve(f"Press {key.title()}", self._context(title), reason)
+            now = self.reader.focus_in(hwnd)
+            if win.title_of(hwnd) != title or (now.name, now.kind) != (focus.name, focus.kind):
+                raise Refused("the screen changed while waiting for approval. Look again and ask again.")
+        self._check()
+        win.post_key(hwnd, key, times)
+        if key in ("enter", "delete"):
+            self._typed = ""
+        if key in ("enter", "tab", "esc"):
+            self._field = None  # the focus is likely to have moved on
+        for _ in range(8):
+            self._sleep(0.05)
+            self._give_back(theirs)
+        return f"Pressed {key}" + (f" {times} times" if times > 1 else "") + " in the background. Check in the picture that it worked."
+
     def _press(self, names: list[str], times: int) -> None:
         for _ in range(times):
             self._check()
@@ -519,6 +559,11 @@ class Hands:
         n = max(1, min(int(amount), 20))
         self.face.pass_through(True)
         hwnd = self._window_at(px, py)
+        if self._apart and hwnd != self.user_window:
+            went = self._scroll_behind(self._reachable(hwnd), px, py, direction, max(1, round(n / 5)))
+            if went != "no":
+                self._sleep(0.3)
+                return f"Scrolled {direction} in the background." if went == "yes" else f"It can't scroll further {direction}."
         with self._borrow(hwnd, mouse=True):
             self._go(px, py)
             win.move_to(px, py)
@@ -529,6 +574,24 @@ class Hands:
             self._sleep(0.15)
         self._sleep(0.1)
         return f"Scrolled {direction}."
+
+    def _scroll_behind(self, hwnd: int, x: int, y: int, direction: str, pages: int) -> str:
+        """Browsers ignore the wheel in a covered window. Their lists do follow Page Down once something in them has the focus."""
+        if not win.is_chromium(hwnd):
+            return self.reader.scroll(hwnd, x, y, direction, pages)
+        went = self.reader.scroll(hwnd, x, y, direction, pages, inner=True)
+        if went == "no" and direction in ("up", "down"):
+            things = [e for e in self.reader.elements(hwnd, 1.5) if e.kind in ("button", "link", "list item", "tree item")]
+            near = min(things, key=lambda e: e.distance(x, y), default=None)
+            if near and near.distance(x, y) < 80 and self.reader.focus_in(hwnd, near) != uia.NOTHING:
+                win.post_key(hwnd, f"page{direction}", pages)
+                return "yes"
+        if went == "no":
+            went = self.reader.scroll(hwnd, x, y, direction, pages)
+        if went == "no" and direction in ("up", "down") and self.reader.focus_in(hwnd).kind not in ("", "field"):
+            win.post_key(hwnd, f"page{direction}", pages)  # whatever has the focus passes it on to the page
+            return "yes"
+        return went
 
     def do_drag(self, x1, y1, x2, y2) -> str:
         a, b = self._point(x1, y1), self._point(x2, y2)
@@ -548,15 +611,32 @@ class Hands:
     def do_open_url(self, url: str) -> str:
         if not url.lower().startswith(("http://", "https://")):
             raise Refused("only http and https addresses can be opened.")
-        self._respect_game()
-        theirs, apart = win.foreground(), self._apart
+        if self.in_game or self._apart:
+            return self._page_behind(url)
         before = self.user_window, win.title_of(self.user_window)
         webbrowser.open(url)
-        if apart:  # they are busy in another window, so the page opens behind it
-            opened = self._changed(before, 6)
-            self._give_back(theirs)
-            return "Page opened behind the user's window." if opened else "Asked the browser to open it; nothing visible yet."
         return "Page opened." if self._changed(before, 6) else "Asked the browser to open it; nothing visible yet."
+
+    def _page_behind(self, url: str) -> str:
+        if self.in_game and win.exclusive():
+            self._respect_game()
+        theirs, before = win.foreground(), dict(win.windows())
+        webbrowser.open(url)
+        mine, end, settled = 0, time.monotonic() + 8, 0.0
+        while time.monotonic() < end and not (settled and time.monotonic() > settled):
+            self._sleep(0.02)
+            now = win.foreground()
+            if now and now != theirs and not win.is_ours(now):
+                mine = now
+                win.focus(theirs)
+            mine = mine or next((h for h, t in win.windows() if h != theirs and before.get(h) != t and win.process_of(h).lower() in BROWSERS), 0)
+            if mine and not settled:
+                settled = time.monotonic() + 1  # it may push itself forward once more
+        if not mine:
+            return "Asked the browser to open it; nothing visible yet."
+        win.show_behind(mine)
+        self._work, self._apart, self._field, self._acted = mine, True, None, time.monotonic()
+        return "The page is open behind the user's window. Your next picture shows it, and you can work in it there."
 
     def _changed(self, before: tuple[int, str], seconds: float) -> bool:
         end = time.monotonic() + seconds
@@ -622,15 +702,16 @@ class Hands:
         if mine:
             win.show_behind(mine)
         else:
-            self._respect_game()  # a program that starts may push itself in front of the game
+            if self.in_game and win.exclusive():
+                self._respect_game()  # a program that starts may push itself forward, and this game would be minimized
             subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{self._apps[app]}"])
             end = time.monotonic() + LOADING_SECONDS
             while not mine and time.monotonic() < end:
-                self._sleep(0.1)
-                fresh = [h for h in self._windows_of(app) if h not in known] or [h for h, _ in win.windows() if h not in known]
-                mine = fresh[0] if fresh else 0
+                self._sleep(0.03)
                 if win.foreground() != theirs:
                     win.focus(theirs)
+                fresh = [h for h in self._windows_of(app) if h not in known] or [h for h, _ in win.windows() if h not in known]
+                mine = fresh[0] if fresh else 0
             if not mine:
                 raise Refused(f"{app} was started, but no window showed up. It may still be loading.")
             for _ in range(10):  # apps like to push themselves forward while they load
@@ -707,7 +788,7 @@ class Hands:
         return f"Now looking at screen {self._screen + 1} of {n}. Say 'look at my active screen' to follow your windows again."
 
     def do_read_window(self) -> str:
-        if self.frame is None:
+        if self.frame is None or not self.frame.width:
             raise Refused("no screen picture yet, try again in a second.")
         hwnd = self.window
         lines, seen = [], set()
