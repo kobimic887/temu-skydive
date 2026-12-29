@@ -269,3 +269,45 @@ def test_look_at_screen_with_one_monitor(rig, monkeypatch):
     monkeypatch.setattr(win, "monitors", lambda: [(0, 0, 1920, 1080)])
     monkeypatch.setattr(win, "monitor_rect", lambda h: (0, 0, 1920, 1080))
     assert "only one monitor" in hands.run("look_at_screen", {"which": "next"})["result"]
+
+
+def test_grabbing_the_mouse_stops_it_until_the_next_request(rig, monkeypatch):
+    hands, _, done, _ = rig
+    where = [0, 0]
+    monkeypatch.setattr(win, "cursor_pos", lambda: tuple(where))
+    monkeypatch.setattr(win, "last_injected", 0.0)
+    click = {"target": "Search", "x": 200, "y": 120}
+    where[0] = 500
+    hands.watch()  # nothing is running, so this is just someone using their PC
+    hands._user_moved = -100
+    assert hands.run("click", click)["ok"]
+    hands.watch()
+    where[0] += 20
+    hands.watch()  # a nudge
+    assert not hands._taken
+    where[0] += 60
+    hands.watch()
+    hands._user_moved = -100
+    done.clear()
+    assert "took the mouse" in hands.run("click", click)["result"] and not acted(done)
+    assert hands.run("press_keys", {"keys": "volumeup"})["ok"]  # no mouse needed
+    hands.heard("carry on")
+    assert hands.run("click", click)["ok"]
+
+
+def test_moving_the_mouse_to_answer_is_not_grabbing_it(rig, monkeypatch):
+    hands, face, done, _ = rig
+    where = [0, 0]
+    monkeypatch.setattr(win, "cursor_pos", lambda: tuple(where))
+    monkeypatch.setattr(win, "last_injected", 0.0)
+
+    def reply():
+        where[0] = 700
+        hands.watch()
+        hands.answer(True)
+
+    face.reply = reply
+    assert hands.run("click", {"target": "Send", "x": 940, "y": 920})["ok"]
+    where[0] = 760
+    hands.watch()  # the hand is still leaving the button
+    assert not hands._taken

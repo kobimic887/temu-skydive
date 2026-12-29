@@ -43,6 +43,7 @@ class Settings:
     user: str = ""  # what it calls the person using it
     city: str = ""  # for "what's the weather"
     wake: bool = False  # only answer after hearing the name
+    only_me: bool = False  # ignore every voice but the owner's
     voice: str = "Charon"
     speak: bool = True
     mic: str = ""  # device name, empty = Windows default

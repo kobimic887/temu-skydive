@@ -79,6 +79,12 @@ class Desk:
     def halt(self):
         self.stop.set()
 
+    def go_on(self):
+        pass
+
+    def installed(self, name):
+        return False
+
     def run(self, name, args):
         self.log.append((name, args))
         if name in skills.NAMES:

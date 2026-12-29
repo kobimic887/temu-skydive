@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Protocol
 
-from . import apps, skills
+from . import apps, owner, quick, skills
 from .actions import Hands
 from .audio import Audio
 from .config import Settings, get_api_key
@@ -93,6 +93,7 @@ class Brain(threading.Thread):
         self._main: asyncio.Task | None = None
         self._cam_lock = threading.Lock()
         self._wake: Wake | None = None
+        self._gate: owner.Gate | None = None
         self._before: collections.deque[bytes] = collections.deque(maxlen=38)  # 1.5 s: the name itself
         self._until = self._woke = 0.0
         self._doing, self._doing_since = "", 0.0
@@ -173,7 +174,7 @@ class Brain(threading.Thread):
         self.just_woke = True
         if listen:
             for chunk in self._before:
-                self._put(chunk)
+                self._pass(chunk)
             self.ui.status("listening")
         self._before.clear()
 
@@ -205,6 +206,33 @@ class Brain(threading.Thread):
             self.ui.problem(f"Couldn't start listening for “{self.settings.name}”: {str(e)[:120]}")
             return False
 
+    async def _load_lock(self) -> bool:
+        if not (self.settings.only_me and owner.learned()):
+            return True
+
+        def load() -> owner.Gate:
+            owner.download()
+            return owner.Gate(owner.Detector().speech, owner.Voices().score)
+
+        try:
+            self._gate = await asyncio.to_thread(load)
+            return True
+        except Exception as e:  # noqa: BLE001 - never quietly listen to everybody instead
+            self.ui.problem(f"Couldn't turn on the voice lock: {str(e)[:120]}")
+            return False
+
+    async def quick(self, text: str) -> bool:
+        """Volume, songs and opening an app need no AI. False means it is one for the AI after all."""
+        found = quick.match(text, self.settings.name, self.hands.installed)
+        if not found:
+            return False
+        tool, args, done = found
+        result = await self.act(tool, args)
+        if result["ok"]:
+            self.ui.caption("it", done, append=False)
+            self.state("listening")
+        return result["ok"]
+
     def run(self) -> None:
         asyncio.set_event_loop(self.loop)
         self.hands.ask_aloud = self.ask_aloud
@@ -223,7 +251,7 @@ class Brain(threading.Thread):
         try:
             self.ui.status("connecting")
             await asyncio.to_thread(self._load_apps)
-            if await self._load_wake():
+            if await self._load_wake() and await self._load_lock():
                 dozing = asyncio.create_task(self._doze())
                 try:
                     await self.session()
@@ -288,7 +316,11 @@ class Brain(threading.Thread):
             if self._wake.hear(chunk):
                 self.wake_up()
             return
-        self._put(chunk)
+        self._pass(chunk)
+
+    def _pass(self, chunk: bytes) -> None:
+        for part in self._gate.feed(chunk) if self._gate else [chunk]:
+            self._put(part)
 
     def _put(self, chunk: bytes) -> None:
         if self.mic.full():

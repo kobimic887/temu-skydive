@@ -159,6 +159,8 @@ class GeminiBrain(Brain):
             else:
                 self.ui.caption("you", text, append=False)
                 self.hands.heard(text, self.settings.name)
+                if await self.quick(text):
+                    continue
             self.state("thinking")
             await self._see(live, force=self.just_woke)
             self.just_woke = False
@@ -169,6 +171,7 @@ class GeminiBrain(Brain):
         self._call(self._app_note, f"[From the app, not the user: a reminder is due now. Tell the user: {text}]")
 
     def do_later(self, text: str) -> None:
+        self.hands.go_on()
         self._call(self._app_note, f"[From the app: the user scheduled this for now. Do it and tell them the result: {text}]")
 
     def _app_note(self, note: str) -> None:

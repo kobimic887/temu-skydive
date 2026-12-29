@@ -47,6 +47,12 @@ class FakeHands:
     def heard(self, text, name=""):
         pass
 
+    def installed(self, name):
+        return False
+
+    def go_on(self):
+        pass
+
 
 @pytest.fixture
 def panel():
@@ -151,37 +157,136 @@ def test_every_other_signal_is_delivered(panel):
     assert panel.state.text() == "Skydive is ready"
 
 
-def test_message_panel_expands_and_collapses(panel):
-    b = panel.bridge
+def settle(panel, seconds=0.5):  # the window is animated
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        panel.app.processEvents()
+        time.sleep(0.01)
 
-    def settle():  # the height change is animated once the window is shown, so let it finish
-        for _ in range(12):
-            panel.app.processEvents()
-            time.sleep(0.03)
 
-    b.status("off")
-    settle()
-    assert panel.msg.isHidden()  # idle: just the HUD bar, no message window
+class Talker:
+    """A session whose voice we switch on and off."""
 
-    panel.brain = object()  # a session is running
-    b.status("listening")
-    b.caption("it", "Tomorrow in Haifa: light showers.", False)
-    settle()
-    assert not panel.msg.isHidden() and panel.it.text().startswith("Tomorrow")
+    muted = False
 
-    b.ask("Send an email", "In: chat", "it is your Gmail", 30)
-    settle()
-    tall = panel.height()
-    assert not panel.review.isHidden()
+    def __init__(self):
+        self.audio = Sound()
 
-    b.ask_done()
-    settle()
-    assert panel.review.isHidden() and panel.height() < tall  # the card's space is reclaimed
+    def quit(self):
+        pass
 
-    panel.brain = None
-    b.ended()
-    settle()
-    assert panel.msg.isHidden()  # collapses back to the bar
+
+@pytest.fixture
+def live(panel):
+    panel.show()
+    panel.brain = Talker()
+    panel.bridge.status("listening")
+    settle(panel, 0.3)
+    return panel
+
+
+def test_the_window_is_open_only_while_it_speaks(live):
+    b = live.bridge
+    for state in ("listening", "thinking", "acting", "asleep"):
+        b.status(state)
+        b.caption("you", "what's the weather", False)
+        settle(live, 0.1)
+        assert live.msg.isHidden(), state
+    y = live.y()
+    live.brain.audio.talking = True
+    b.status("speaking")
+    b.caption("it", "Light showers.", False)
+    settle(live)
+    assert not live.msg.isHidden() and live.y() == y  # the bar itself doesn't move
+    b.status("listening")  # the reply has arrived, but is still being said
+    settle(live, 0.3)
+    assert live.glyph.state == "speaking"
+    live.brain.audio.talking = False
+    settle(live, 2.4)
+    assert live.msg.isHidden() and live.glyph.state == "listening"
+
+
+def test_long_replies_are_complete_and_scroll_to_the_newest_line(live):
+    text = " ".join(f"word{i}" for i in range(400))
+    for i in range(0, len(text), 200):
+        live.bridge.caption("it", text[i : i + 200], i > 0)
+    settle(live)
+    assert live.it.text() == text
+    bar = live.scroll.verticalScrollBar()
+    assert live.scroll.height() == ui.MAXMSG and bar.maximum() > 200 and bar.value() == bar.maximum()
+    assert live.cap.height() >= live.it.heightForWidth(live.cap.width())  # room for every line
+    bar.setValue(10)  # they scroll up to read
+    live.bridge.caption("it", " more words" * 20, True)
+    settle(live)
+    assert bar.value() == 10
+
+
+def test_an_approval_opens_it_and_closing_gives_the_space_back(live):
+    live.bridge.ask("Send an email", "In: chat\n" * 6, "it is your Gmail", 30)
+    settle(live)
+    tall = live.height()
+    assert not live.msg.isHidden() and live.glyph.state == "asking"
+    assert live.clip.height() >= live.body.height()  # nothing cut off
+    live.bridge.ask_done()
+    settle(live)
+    assert live.msg.isHidden() and live.height() < tall and live.glyph.state == "listening"
+
+
+def test_why_it_stopped_stays_until_it_is_clicked_away(live):
+    live.bridge.problem("Google refused the API key.")
+    live.bridge.ended()
+    settle(live)
+    assert not live.msg.isHidden() and not live.trouble.isHidden()
+    live._fold()
+    settle(live)
+    assert live.msg.isHidden() and live.trouble.isHidden()
+
+
+def test_typing_opens_the_box_and_keeps_it(live):
+    live.typing.setChecked(True)
+    settle(live)
+    assert not live.msg.isHidden() and not live.input.isHidden()
+    live.typing.setChecked(False)
+    settle(live)
+    assert live.msg.isHidden()
+
+
+def test_the_contents_are_never_squashed_while_it_opens(live):
+    live.bridge.caption("it", "Some text that takes a few lines. " * 12, False)
+    live.typing.setChecked(True)
+    end = time.monotonic() + 0.4
+    while time.monotonic() < end:
+        live.app.processEvents()
+        assert live.input.geometry().top() >= live.scroll.geometry().bottom()
+        time.sleep(0.005)
+
+
+def test_simple_typed_commands_skip_the_ai(panel):
+    b = brain_for(gemini.GeminiBrain, panel)
+    ran = []
+    b.hands.installed = lambda name: False
+    b.hands.run = lambda name, args: ran.append((name, args)) or {"ok": True, "result": "Pressed."}
+    assert asyncio.run(b.quick("turn it up")) and ran[0][0] == "press_keys"
+    assert not asyncio.run(b.quick("write a poem"))
+    b.hands.run = lambda name, args: {"ok": False, "result": "NOT done"}
+    assert not asyncio.run(b.quick("turn it up"))  # it failed, so the AI gets to try
+
+
+def test_the_voice_lock_needs_a_learned_voice(panel, monkeypatch, tmp_path):
+    monkeypatch.setattr(ui.owner, "PRINT", tmp_path / "owner.npy")
+    monkeypatch.setattr(config, "get_api_key", lambda service="gemini": "k")
+    panel.settings.only_me = True
+    d = ui.SettingsDialog(panel.settings, panel, panel.hands.skills, panel.bridge)
+    assert not d.only_me.isChecked() and not d.only_me.isEnabled()
+    (tmp_path / "owner.npy").write_bytes(b"x")
+    d = ui.SettingsDialog(panel.settings, panel, panel.hands.skills, panel.bridge)
+    assert d.only_me.isChecked() and d.only_me.isEnabled()
+    v = ui.VoiceDialog(panel.settings, panel.bridge, panel)
+    panel.bridge.s_learn.emit(50, "Talk now…")
+    assert v.bar.value() == 50
+    panel.bridge.s_learn.emit(-1, "That didn't work.")
+    assert v.go.isEnabled()
+    v.done(0)
 
 
 def test_connected_apps_window(panel, monkeypatch):

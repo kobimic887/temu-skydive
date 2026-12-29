@@ -287,6 +287,9 @@ class LocalBrain(Brain):
         if stopping:
             self.state("listening")
             return
+        if await self.quick(text):
+            self.history += [{"role": "user", "content": text}, {"role": "assistant", "content": "Done."}]
+            return
         self.turn = asyncio.create_task(self._turn(text))
 
     # --- thinking ---

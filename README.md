@@ -4,9 +4,10 @@ A Windows take on OpenAI's Skydive. You talk or type, it looks at your screen, m
 and it answers out loud.
 
 It sits as a slim, neon-blue HUD bar in the centre of the screen with the status orb in the middle. When it speaks, a
-matching message window drops out from under the bar and grows with the reply (long answers scroll); it folds away again
-when the orb goes quiet. The orb's colour tracks what it's doing — grey asleep, blue listening, purple thinking, cyan
-speaking, orange acting or waiting for your OK.
+matching message window drops out from under the bar, grows with the reply, scrolls if it is long, and folds away again
+when it stops talking. Approvals, reminders and errors open it too; click it to hide it. The keyboard button opens a box
+for typing. The orb's colour tracks what it's doing: grey asleep, blue listening, purple thinking, cyan speaking, orange
+acting or waiting for your OK.
 
 ## Start
 
@@ -15,7 +16,8 @@ speaking, orange acting or waiting for your OK.
 3. Press **Start** or **Ctrl+Shift+Space** and talk.
 
 Press **Ctrl+Alt+M** to mute or unmute the microphone, also in a game: a low beep means muted, a high one means on. Both
-shortcuts can be changed in Settings. Press **Esc twice** to stop everything. Hiding the panel leaves the parachute in the tray.
+shortcuts can be changed in Settings. Press **Esc twice** to stop everything, or just move the mouse to take over: it stops what it was doing on the screen until
+you ask for something again. Hiding the panel leaves the parachute in the tray.
 
 Turn on **Start with Windows** in Settings to have it launch at login.
 
@@ -60,6 +62,20 @@ through, so keep an eye on it around money and private chats.
 - Turn on **Only answer when I say the name** and it sleeps until it hears the name. The listening for the name happens on
   the PC, so nothing goes to Google before that. After an answer it stays awake for about 8 seconds for a follow-up.
 
+## Only your voice
+
+In Settings press **Learn my voice**, talk for ten seconds, and tick **Only listen to my voice**. The TV, friends in the
+room and other voices are then ignored. Your voice is learned and checked on this PC.
+
+It is a filter, not a security lock. In a test with recordings of 26 people it let the owner through almost every time and
+stopped most sentences from others, but part of about one in eight got through. Very short words like "yes" can't be told
+apart, so anyone can say those.
+
+## Instant commands
+
+"Louder", "next song", "pause the music" and "open Discord" are done at once without the AI when you type them, or say them
+with the Qwen brain. Speaking to Gemini, they go through Gemini as before.
+
 ## Gmail, Calendar and other apps
 
 In Settings press **Gmail, Calendar and more**, get a free Composio key, paste it, and press **Connect** next to an app. Then:
@@ -95,3 +111,10 @@ To publish an update, raise `__version__` in `temu_skydive/__init__.py`, commit,
     uv sync --extra local
     .venv\Scripts\python -m pytest
     .venv\Scripts\python tests\simulate.py gemini    # or local: real model, make-believe desktop
+
+## Credits
+
+The voice lock, instant commands and stopping when you take the mouse are ideas from
+[Open Ultron](https://github.com/codeWithNitish01/OpenUltron) (Apache 2.0); the code here is our own. The voice lock uses
+the [WeSpeaker](https://github.com/wenet-e2e/wespeaker) ResNet34 model (CC BY 4.0) and
+[Silero VAD](https://github.com/snakers4/silero-vad) (MIT), downloaded when you first use it.

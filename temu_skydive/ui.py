@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import queue
 import threading
 import time
 import wave
@@ -17,13 +18,13 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
 )  # fmt: skip
 
-from . import __version__, apps, config, update, win
+from . import __version__, apps, config, owner, update, win
 from .actions import Hands
 from .skills import Memory, Skills
-from .audio import OUT_RATE, devices
+from .audio import OUT_RATE, Audio, devices
 from .voices import windows_voice
 from .wake import usable
 
@@ -32,6 +33,7 @@ VIOLET, CYAN = "#7b5cff", "#15c6d4"
 EDGE, TXT, TXT2 = "#2b3342", "#eef2f8", "#9fabbd"
 NEON, NEON2, NEON_DK = "#35d6ff", "#a9f0ff", "#0c88b4"  # the electric-blue HUD outline, from bright to dim
 GLOW = 16  # a transparent margin around the bar so the neon glow is not clipped
+NECK = 12  # height of the angled join between the bar and the message window
 MAXMSG = 220  # the message panel grows with the reply, then scrolls once it passes this
 # The orb's colour for each state. A second, lighter tint gives it depth.
 ORB = {
@@ -56,8 +58,6 @@ STATES = {
 }
 STYLE = f"""
 #bar {{ background: transparent; }}
-#panel {{ background: rgba(5,9,15,0.85); border: 1px solid {NEON_DK};
-  border-top: none; border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }}
 QLabel {{ color: {TXT}; background: transparent; }}
 #state {{ color: {NEON2}; font-weight: 700; font-size: 8.5pt; letter-spacing: 1.5px; }}
 #you {{ color: {TXT2}; }}
@@ -89,6 +89,16 @@ QPushButton#go {{ background: {ORANGE}; color: white; border: none; }}
 QPushButton#go:hover {{ background: #c94a08; }}
 """
 
+# The windows are light, and would otherwise inherit the bar's pale text.
+DIALOG = f"""
+QDialog {{ background: {PAPER}; }}
+QLabel, QCheckBox {{ color: {INK}; }}
+QCheckBox:disabled {{ color: {SOFT}; }}
+QPushButton {{ color: {INK}; background: white; border: 1px solid #b9cbdc; border-radius: 8px; padding: 6px 14px; }}
+QPushButton:hover {{ background: #e6f1fb; }}
+QPushButton:focus {{ border: 1px solid {SKY}; }}
+QPushButton:disabled {{ color: {SOFT}; background: #eef3f8; }}
+"""
 
 def draw_chute(p: QPainter, box: QRectF, color: str, sway: float = 0.0, puff: float = 1.0) -> None:
     """The mark: a parachute. puff 0 is packed, 1 is open."""
@@ -348,14 +358,9 @@ class HudBar(QFrame):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(self.rect()).adjusted(GLOW, GLOW, -GLOW, -1)
-        if self.center_of is not None:
-            g = self.center_of.geometry()
-            pod = QRectF(g.left(), g.top(), g.width(), g.height())
-        else:
-            pod = QRectF(r.center().x() - 60, 0, 120, 0)
-        path = hud_path(r, pod)
+        path = hud_path(r, QRectF(self.center_of.geometry()) if self.center_of else QRectF(0, 0, 120, 0))
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 240))  # a near-pure black fill
+        p.setBrush(QColor(0, 0, 0))
         p.drawPath(path)
         # The neon edge, built up from a wide soft glow to a crisp line.
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -370,6 +375,36 @@ class HudBar(QFrame):
         sheen.setColorAt(1.0, tint(NEON2, 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(sheen)
+        p.drawPath(path)
+
+
+class Drop(QFrame):
+    """The message window. A neck as wide as the pod joins it to the bar, then it widens."""
+
+    def __init__(self, bar: HudBar) -> None:
+        super().__init__(objectName="panel")
+        self.bar = bar
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height() - 3
+        left, right, cx = 3, w - 3, w / 2
+        neck = max(self.bar.center_of.width() / 2 + 22, 60) - 11  # the pod's bottom edge, see hud_path
+        s, r = min(NECK, h / 4), min(20, h / 4)
+        path = QPainterPath(QPointF(cx - neck, 0))
+        for x, y in ((cx - neck - s, s), (left + s, s), (left, 2 * s), (left, h - r)):
+            path.lineTo(x, y)
+        path.quadTo(left, h, left + r, h)
+        path.lineTo(right - r, h)
+        path.quadTo(right, h, right, h - r)
+        for x, y in ((right, 2 * s), (right - s, s), (cx + neck + s, s), (cx + neck, 0)):
+            path.lineTo(x, y)
+        p.setBrush(QColor(0, 0, 0, 228))
+        p.setPen(QPen(tint(NEON, 38), 5))
+        p.drawPath(path)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(tint(NEON, 190), 1.2))
         p.drawPath(path)
 
 
@@ -394,6 +429,7 @@ class Bridge(QObject):
     s_sound = Signal(str, bool)
     s_mute_key = Signal()
     s_apps = Signal(object, str)  # connected apps, or what went wrong
+    s_learn = Signal(float, str)  # how much of the voice is learned, and what to say about it
 
     def __init__(self) -> None:
         super().__init__()
@@ -429,7 +465,10 @@ class Panel(QWidget):
         self._deadline = 0.0
         self._news = ""  # "", offer, staging, updating, countdown, done
         self._left = 0
-        self._msgshown = False  # whether the drop-down message panel should be open
+        self._raw = "off"  # the brain's own state; the orb keeps showing "speaking" until the sound ends
+        self._until = 0.0  # the message window stays open until then
+        self._spoke = self._stale = False  # this reply was heard aloud; what is on show is finished with
+        self._drop = -1  # the height the message window has or is moving to
         self._top = 0  # the bar's fixed top, so it stays centred while the panel grows below it
         self.setWindowTitle(config.APP)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -481,6 +520,7 @@ class Panel(QWidget):
         self.mic = self._button("\ue720", "Mute microphone", self._mute, True)
         self.voice = self._button("\ue767", "Turn voice off", self._speak, True)
         self.voice.setChecked(not self.settings.speak)
+        self.typing = self._button("\ue765", "Type instead of talking", self._type, True)
         self.halt = self._button("\ue71a", "Stop (Esc twice)", self.stop)
         self.gear = self._button("\ue713", "Settings", self.open_settings)
         self.close_ = self._button("\ue711", "Hide", self._dismiss)
@@ -495,7 +535,7 @@ class Panel(QWidget):
         ll = QHBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.setSpacing(4)
-        for b in (self.mic, self.voice):
+        for b in (self.typing, self.mic, self.voice):
             ll.addWidget(b)
         ll.addStretch(1)
         centre = QWidget()
@@ -517,9 +557,15 @@ class Panel(QWidget):
         self.bar.center_of = centre
 
         # The message window that drops out from under the bar when there is something to show.
-        self.msg = QFrame(objectName="panel")
-        mcol = QVBoxLayout(self.msg)
-        mcol.setContentsMargins(18, 12, 18, 14)
+        # Its contents always have their full size and are only uncovered, so nothing gets squashed while it moves.
+        self.bar.setParent(self)
+        self.msg = Drop(self.bar)
+        self.msg.setParent(self)
+        self.msg.setToolTip("Click to hide")
+        self.clip = QWidget(self.msg)
+        self.body = QWidget(self.clip)
+        mcol = QVBoxLayout(self.body)
+        mcol.setContentsMargins(0, 0, 0, 0)
         mcol.setSpacing(8)
         self.scroll = QScrollArea(widgetResizable=False)  # we size the inner widget ourselves, so text never squashes
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -561,95 +607,132 @@ class Panel(QWidget):
         self.input = QLineEdit(objectName="ask", placeholderText="Tell me what to do, or just talk")
         self.input.returnPressed.connect(self._send)
         mcol.addWidget(self.input)
+        self.input.hide()
         self.msg.hide()
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        outer.addWidget(self.bar)
-        row2 = QWidget()
-        pr = QHBoxLayout(row2)
-        pr.setContentsMargins(GLOW, 0, GLOW, GLOW)  # keep the panel edges flush with the bar's rails
-        pr.addWidget(self.msg)
-        self.panelrow = row2
-        outer.addWidget(row2)
 
         self._count = QTimer(self, interval=250)
         self._count.timeout.connect(self._tick)
         self._clock = QTimer(self, interval=1000)
         self._clock.timeout.connect(self._countdown)
         self._morph = QVariantAnimation(self, duration=200, easingCurve=QEasingCurve.Type.OutCubic)
-        self._morph.valueChanged.connect(lambda h: self.resize(self.width(), int(h)))
+        self._morph.valueChanged.connect(self._uncover)
+        self._watcher = QTimer(self, interval=150)
+        self._watcher.timeout.connect(self._watch)
 
     # --- window ---
 
     def _place(self) -> None:
-        """Centre the collapsed bar on the screen. The panel then grows downward from here,
-        so the bar itself stays at the centre."""
-        self.msg.hide()
-        self.layout().activate()
-        self.adjustSize()
+        """Centre the bar on the screen. The message window opens downward, so the bar stays where it is."""
+        tall = self.bar.sizeHint().height()
+        self.bar.setGeometry(0, 0, self.width(), tall)
         area = QGuiApplication.primaryScreen().availableGeometry()
-        self._top = area.center().y() - self.height() // 2
+        self._top = area.center().y() - (tall + GLOW) // 2
         self.move(area.center().x() - self.width() // 2, self._top)
+        self._fit()
 
     def _want_panel(self) -> bool:
+        loading = self._raw == "connecting" and not self.it.isHidden()  # e.g. "Downloading voices: 40%"
         return (
-            self.brain is not None or not self.review.isHidden() or not self.news.isHidden() or self._msgshown
-        )
+            loading or self.typing.isChecked() or time.monotonic() < self._until
+            or not self.review.isHidden() or not self.news.isHidden()
+        )  # fmt: skip
 
-    def _size_msg(self) -> None:
-        """Size the caption area to the text: short reply, short panel; long reply, it scrolls.
-        The inner widget is sized by hand to the wrapped text, so lines never overlap."""
+    def _size_captions(self, inner: int) -> None:
+        """Short reply, short window; long reply, it scrolls. Never cut off."""
+        bar = self.scroll.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 4  # unless they scrolled up to read something again
         shown = any(not label.isHidden() and label.text() for label in (self.you, self.it, self.trouble))
-        inner = self.width() - 2 * GLOW - 36  # the panel's content width, inside both margins
-        lay = self.cap.layout()
+        self.scroll.setVisible(shown)
         if not shown:
-            self.cap.resize(inner, 0)
-            self.scroll.setVisible(False)
-            self.scroll.setFixedHeight(0)
             return
-        bar = 9 if lay.totalHeightForWidth(inner) > MAXMSG else 0  # a scrollbar steals some width
-        width = inner - bar
+        lay = self.cap.layout()
+        width = inner
+        if lay.totalHeightForWidth(inner) > MAXMSG:
+            width -= 9  # room for the scrollbar
         need = lay.totalHeightForWidth(width)
         self.cap.resize(width, need)
-        self.scroll.setVisible(True)
-        self.scroll.setFixedHeight(min(need + 2, MAXMSG))
+        self.scroll.setFixedHeight(min(need, MAXMSG))
+        if follow:
+            bar.setMaximum(max(0, need - MAXMSG))
+            bar.setValue(bar.maximum())
 
     def _fit(self) -> None:
-        self.msg.setVisible(self._want_panel())
-        self._size_msg()
-        # Recompute the whole layout chain now, innermost first. A widget hidden this instant (the
-        # review card) only drops out of each sizeHint once its layout is recomputed; without this the
-        # nested wrappers stay stale within the call and the panel never shrinks back.
-        chain = (self.msg.layout(), self.panelrow.layout(), self.layout())
-        for lay in chain:
+        """Open, resize or close the message window to match what there is to show."""
+        target = 0
+        if self._want_panel():
+            inner = self.width() - 2 * GLOW - 36
+            self._size_captions(inner)
+            lay = self.body.layout()
             lay.invalidate()
-        for lay in chain:
+            need = lay.totalHeightForWidth(inner) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
+            self.body.setGeometry(0, 0, inner, need)
             lay.activate()
-        # sizeHint, not totalHeightForWidth: the captions live in a scroll area, which hides their
-        # height-for-width from the outer layout (it would return -1 and the panel would never shrink).
-        target = self.sizeHint().height()
-        self.move(self.x(), self._top)  # keep the bar anchored while the height changes
-        if abs(target - self.height()) <= 8 or not self.isVisible():
-            self._morph.stop()
-            self.resize(self.width(), target)
+            target = need + NECK + 10 + 17
+            self._watcher.start()
+        if target == self._drop:
             return
+        self._drop = target
         self._morph.stop()
-        self._morph.setStartValue(self.height())
+        if not self.isVisible():
+            self._uncover(target)
+            return
+        self._morph.setStartValue(self.msg.height() if not self.msg.isHidden() else 0)
         self._morph.setEndValue(target)
         self._morph.start()
 
+    def _uncover(self, h: int) -> None:
+        wide, tall = self.width() - 2 * GLOW, self.bar.height()
+        self.msg.setVisible(h > 0)
+        self.msg.setGeometry(GLOW, tall, wide, h)
+        self.clip.setGeometry(18, NECK + 10, wide - 36, max(0, h - NECK - 10 - 10))
+        self.resize(self.width(), tall + h + GLOW)
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        self.move(self.x(), min(self._top, max(screen.availableGeometry().top(), screen.availableGeometry().bottom() - self.height())))
+        if h == 0 and self._drop == 0:
+            self.it.hide()
+            self.trouble.hide()
+            if self._stale:
+                self.you.hide()
+
+    def _talking(self) -> bool:
+        return bool(getattr(getattr(self.brain, "audio", None), "talking", False))
+
+    def _watch(self) -> None:
+        """Follows the sound itself: the window closes shortly after the voice stops, not while it is talking."""
+        now = time.monotonic()
+        if self._talking():
+            self._spoke = True
+            self._until = now + 1.5 if self.trouble.isHidden() else max(self._until, now + 1.5)
+        elif self.glyph.state == "speaking" and self._raw != "speaking":
+            self._status(self._raw)
+        if self.scroll.underMouse():
+            self._until = max(self._until, now + 1.5)  # they are reading or scrolling
+        self._fit()
+        if self._drop == 0 and not self._talking():
+            self._watcher.stop()
+
+    def _fold(self) -> None:
+        """They clicked it away."""
+        self._until = 0.0
+        if self._news in ("offer", "done"):
+            self.news.hide()
+        self.typing.setChecked(False)
+        self._fit()
+
     def mousePressEvent(self, e) -> None:
         self._drag = e.globalPosition().toPoint() - self.pos()
+        self._from = self.pos()
 
     def mouseMoveEvent(self, e) -> None:
         if self._drag is not None:
             self.move(e.globalPosition().toPoint() - self._drag)
             self._top = self.y()  # remember where it was dragged, so the panel still grows downward
 
-    def mouseReleaseEvent(self, _e) -> None:
+    def mouseReleaseEvent(self, e) -> None:
+        clicked = self._drag is not None and (self.pos() - self._from).manhattanLength() < 5
         self._drag = None
+        if clicked and not self.msg.isHidden() and self.msg.geometry().contains(e.position().toPoint()):
+            self._fold()
 
     def _dismiss(self) -> None:
         self.stop()
@@ -666,7 +749,7 @@ class Panel(QWidget):
         self.begin()
 
     def begin(self) -> None:
-        self._msgshown = False
+        self._until = 0.0
         for label in (self.you, self.it, self.trouble):
             label.hide()
         self._fit()
@@ -684,6 +767,13 @@ class Panel(QWidget):
         if self.brain:
             self.brain.quit()
         self.cursor_.hide()
+
+    def _type(self, on: bool) -> None:
+        self.input.setVisible(on)
+        self._fit()
+        if on:
+            self.activateWindow()
+            self.input.setFocus()
 
     def _send(self) -> None:
         text = self.input.text().strip()
@@ -723,39 +813,57 @@ class Panel(QWidget):
     # --- signals from the brain ---
 
     def _status(self, state: str) -> None:
+        self._raw = state
         if not self.review.isHidden() and state != "off":
             state = "asking"
+        elif state == "listening" and self._talking():
+            state = "speaking"  # the whole reply has arrived, but it is still being said
+            self._watcher.start()
         running = state != "off"
         self.glyph.set_state(state)
         name = self.settings.name
         text = {"off": f"{name} is ready", "asleep": f"Say “{name}”"}.get(state, STATES[state])
         if state in ("listening", "asleep") and self.mic.isChecked():
-            text = "Mic off, type below"
+            text = "Mic off"
         self.state.setText(text)
         self.start.setVisible(not running)
         for b in (self.mic, self.voice, self.halt):
             b.setVisible(running)
-        self._fit()  # open the panel while a session runs, collapse it to the bare bar when off
+        self.bar.update()
+        self.msg.update()  # its neck follows the width of the pod
+        self._fit()
 
     def _caption(self, who: str, text: str, append: bool) -> None:
         label = self.you if who == "you" else self.it
-        if who == "you" and not append:
-            self.it.hide()
-            self.it.setText("")
         full = (label.property("full") or "") + text if append else text
         label.setProperty("full", full)
         shown = full.strip()
-        label.setText(shown if len(shown) < 280 else "…" + shown[-280:])
+        label.setText(shown)
         rtl = any("\u0590" <= c <= "\u06ff" for c in shown)
         label.setLayoutDirection(Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight)
         label.show()
-        self._msgshown = True
+        now = time.monotonic()
+        if who == "you":  # their turn: the last reply is over
+            self._stale = False
+            if not append:
+                self.it.setProperty("full", "")
+                if self.trouble.isHidden():
+                    self._until = 0.0
+                if self._want_panel():
+                    self.it.hide()
+        else:
+            self._stale = True
+            if not append:
+                self._spoke = False
+            # If it turns out not to be said aloud, leave time to read it.
+            read = 3.0 if self._spoke else min(max(4.0, len(shown) / 14), 60.0)
+            self._until = max(self._until, now + read)
         self._fit()
 
     def _problem(self, text: str) -> None:
         self.trouble.setText(text)
         self.trouble.show()
-        self._msgshown = True
+        self._until = max(self._until, time.monotonic() + 20) if self.brain else math.inf
         self.show()
         self._fit()
 
@@ -764,7 +872,8 @@ class Panel(QWidget):
 
     def _ended(self) -> None:
         self.brain = None
-        self._msgshown = False  # collapse the message panel back into the bar
+        if not self.trouble.isHidden():
+            self._until = math.inf  # why it stopped stays up until they click it or start again
         self._ask_done()
         self._status("off")
 
@@ -779,7 +888,7 @@ class Panel(QWidget):
         self.review.show()
         self.show()
         self.raise_()
-        self._status("asking")
+        self._status(self._raw)  # the open card makes it "asking"
         self._tick()
         self._count.start()
         self._fit()
@@ -791,9 +900,9 @@ class Panel(QWidget):
 
     def _ask_done(self) -> None:
         self._count.stop()
-        if self.review.isVisible():
+        if not self.review.isHidden():
             self.review.hide()
-            self._fit()
+            self._status(self._raw)
 
     def open_settings(self) -> None:
         if not SettingsDialog(self.settings, self, self.hands.skills, self.bridge).exec():
@@ -808,8 +917,10 @@ class Panel(QWidget):
 
     def _remind(self, text: str, task: bool = False) -> None:
         self.show()  # never takes focus, so a game keeps running
-        self.it.setProperty("full", "")
+        self.you.hide()
         self._caption("it", f"{'Scheduled' if task else 'Reminder'}: {text}", False)
+        self._until = math.inf  # they may be away; it stays until they click it or say something
+        self._fit()
         QApplication.beep()
         if self.brain:
             (self.brain.do_later if task else self.brain.announce)(text)
@@ -922,7 +1033,7 @@ class MemoryDialog(QDialog):
     def __init__(self, memory: Memory, parent: QWidget) -> None:
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("Memory")
-        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
+        self.setStyleSheet(DIALOG)
         self.resize(460, 340)
         self.memory = memory
         col = QVBoxLayout(self)
@@ -947,7 +1058,7 @@ class AppsDialog(QDialog):
     def __init__(self, link: apps.Apps, bridge: Bridge, parent: QWidget) -> None:
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("Connected apps")
-        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
+        self.setStyleSheet(DIALOG)
         self.setMinimumWidth(460)
         self.apps, self.bridge, self.stop = link, bridge, threading.Event()
         col = QVBoxLayout(self)
@@ -1040,11 +1151,91 @@ class AppsDialog(QDialog):
         super().done(code)
 
 
+class VoiceDialog(QDialog):
+    """Learns the owner's voice. Needs about ten seconds of talking, in any language."""
+
+    def __init__(self, settings: config.Settings, bridge: Bridge, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("Learn my voice")
+        self.setStyleSheet(DIALOG)
+        self.setMinimumWidth(460)
+        self.s, self.bridge, self.stop = settings, bridge, threading.Event()
+        col = QVBoxLayout(self)
+        col.setContentsMargins(20, 20, 20, 20)
+        col.setSpacing(12)
+        col.addWidget(QLabel(
+            "Press Start and talk normally for about ten seconds, in any language, with nobody else talking. "
+            "For example, say what you did today, or read this out loud:\n\n"
+            f"“{settings.name}, open Discord and turn the music down. What's the weather tomorrow, and do I have any new "
+            "mail? Remind me at seven to call home, and then find me something good to watch tonight.”\n\n"
+            "Your voice is learned and kept only on this PC.", wordWrap=True))  # fmt: skip
+        self.bar = QProgressBar(maximum=100, textVisible=False)
+        col.addWidget(self.bar)
+        self.note = QLabel(wordWrap=True)
+        col.addWidget(self.note)
+        self.go = QPushButton("Start", clicked=self._start)
+        col.addWidget(self.go)
+        bridge.s_learn.connect(self._show)
+
+    def _start(self) -> None:
+        self.go.setEnabled(False)
+        self.bar.setValue(0)
+        self.note.setText("Getting ready. The first time downloads 27 MB…")
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self) -> None:
+        say = self.bridge.s_learn.emit
+        audio = None
+        try:
+            owner.download()
+            detector, voices = owner.Detector(), owner.Voices()
+            heard: queue.Queue[bytes] = queue.Queue()
+            audio = Audio(heard.put, lambda _level: None, self.s.mic, self.s.speaker)
+            if any("microphone" in p for p in audio.start()):
+                raise ValueError("no microphone was found")
+            say(0, "Talk now…")
+            speech, need, end = bytearray(), int(owner.LEARN * owner.RATE) * 2, time.monotonic() + 60
+            while len(speech) < need and not self.stop.is_set():
+                if time.monotonic() > end:
+                    raise ValueError("I didn't hear enough talking. Check the microphone in Settings")
+                try:
+                    chunk = heard.get(timeout=1)
+                except queue.Empty:
+                    continue
+                if detector.speech(chunk):
+                    speech += chunk
+                    say(99 * len(speech) / need, "Talk now…")
+            if not self.stop.is_set():
+                voices.learn(bytes(speech))
+                say(100, "Done, I know your voice now.")
+        except Exception as e:  # noqa: BLE001 - shown in the window
+            say(-1, f"That didn't work: {str(e)[:160]}.")
+        finally:
+            if audio:
+                audio.stop()
+
+    def _show(self, percent: float, note: str) -> None:
+        self.note.setText(note)
+        self.bar.setValue(max(0, int(percent)))
+        if percent < 0:
+            self.go.setEnabled(True)
+        elif percent >= 100:
+            self.go.setText("Close")
+            self.go.setEnabled(True)
+            self.go.clicked.disconnect()
+            self.go.clicked.connect(self.accept)
+
+    def done(self, code: int) -> None:
+        self.stop.set()
+        self.bridge.s_learn.disconnect(self._show)
+        super().done(code)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, settings: config.Settings, parent: QWidget, skills: Skills, bridge: Bridge) -> None:
         super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle(f"{config.APP} settings")
-        self.setStyleSheet(f"QDialog {{ background: {PAPER}; }} QLabel {{ color: {INK}; }}")
+        self.setStyleSheet(DIALOG)
         self.setMinimumWidth(460)
         self.s = settings
         form = QFormLayout(self)
@@ -1055,6 +1246,14 @@ class SettingsDialog(QDialog):
         self.wake = QCheckBox("Only answer when I say the name")
         self.wake.setChecked(settings.wake)
         form.addRow("", self.wake)
+        self.only_me = QCheckBox("Only listen to my voice")
+        row = QHBoxLayout()
+        self.learn = QPushButton("Learn my voice", clicked=lambda: self._learn(bridge))
+        self.forget = QPushButton("Forget it", clicked=self._forget)
+        for w in (self.only_me, self.learn, self.forget):
+            row.addWidget(w)
+        form.addRow("Voice lock", row)
+        self._lock_shown(settings.only_me)
         self.auto = QCheckBox("Update automatically")
         self.auto.setChecked(settings.auto_update)
         form.addRow("Updates", self.auto)
@@ -1101,6 +1300,23 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+
+    def _lock_shown(self, on: bool) -> None:
+        known = owner.learned()
+        self.only_me.setEnabled(known)
+        self.only_me.setChecked(known and on)
+        self.learn.setText("Learn it again" if known else "Learn my voice")
+        self.forget.setVisible(known)
+
+    def _learn(self, bridge: Bridge) -> None:
+        if VoiceDialog(self.s, bridge, self).exec():
+            self._lock_shown(True)
+
+    def _forget(self) -> None:
+        owner.forget()
+        self.s.only_me = False
+        self.s.save()
+        self._lock_shown(False)
 
     @staticmethod
     def _shortcut(combo: str) -> QKeySequenceEdit:
@@ -1150,6 +1366,7 @@ class SettingsDialog(QDialog):
         self.s.name = config.clean_name(self.name.text())
         self.s.hotkey, self.s.mute_key = combos
         self.s.wake = self.wake.isChecked()
+        self.s.only_me = self.only_me.isChecked()
         self.s.auto_update = self.auto.isChecked()
         try:
             config.set_autostart(self.startup.isChecked())

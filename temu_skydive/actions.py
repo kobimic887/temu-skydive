@@ -16,6 +16,9 @@ from .screen import Frame
 
 APPROVAL_SECONDS = 30
 TAKEOVER_SECONDS = 120
+GRABBED = 40  # pixels the user moves the mouse before it counts as taking over
+TAKEN = ("the user took the mouse, so this was stopped. Do nothing more on the screen. Say in a few words that you "
+         "stopped, and go on only when they ask.")  # fmt: skip
 HANDS_ON = {"click", "type_text", "press_keys", "scroll", "drag", "open_app", "open_url"}
 
 
@@ -102,6 +105,11 @@ class Hands:
         self._target_window = 0
         self._expected_cursor = win.cursor_pos()
         self._user_moved = 0.0
+        self._anchor = self._expected_cursor  # where the pointer was when we last had it
+        self._acting = False  # inside an action that uses the mouse, keyboard or windows
+        self._acted = -100.0  # when the last such action ended
+        self._calm_until = 0.0
+        self._taken = False  # the user grabbed the mouse; hands off until they ask for something
         self._typed = ""
         self._apps: dict[str, str] = {}
         self._screen: int | None = None  # a monitor the user pinned, or None to follow the active window
@@ -111,6 +119,12 @@ class Hands:
     def watch(self) -> None:
         """Call often. Notices the user's mouse and remembers which window they work in."""
         pos = win.cursor_pos()
+        now = time.monotonic()
+        working = self._acting or now - self._acted < 5
+        if not working or self.asking or now < self._calm_until or now - win.last_injected < 0.15 or self.face.covers(*pos):
+            self._anchor = pos
+        elif abs(pos[0] - self._anchor[0]) + abs(pos[1] - self._anchor[1]) > GRABBED:
+            self._taken = True
         ex, ey = self._expected_cursor
         if abs(pos[0] - ex) + abs(pos[1] - ey) > 8:
             self._expected_cursor = pos
@@ -130,9 +144,17 @@ class Hands:
 
     def reset(self) -> None:
         self.stop.clear()
+        self.go_on()
         self._typed = ""
         self._wants_screen = self._screen_until = 0.0
         self._screen = None
+
+    def go_on(self) -> None:
+        """The user asked for something, so it may use the mouse again."""
+        self._taken = False
+
+    def installed(self, name: str) -> bool:
+        return name.lower().strip() in {n.lower() for n in self._apps}
 
     def view_rect(self) -> tuple[int, int, int, int]:
         """The monitor to capture: the one the user pinned, or the one with their active window."""
@@ -152,6 +174,7 @@ class Hands:
 
     def heard(self, text: str, name: str = "") -> None:
         """Every request the user speaks or types. Only their own yes lets it interrupt a full-screen app."""
+        self.go_on()
         if time.monotonic() - self._wants_screen > 45:
             return
         answer = guard.spoken_answer(text, name)
@@ -174,9 +197,10 @@ class Hands:
                 fn = getattr(self, f"do_{name}", None) if name in {t["name"] for t in TOOLS} else None
                 if not fn:
                     raise Refused(f"There is no tool called {name}.")
+                self._acting = name in HANDS_ON and not self._media(args or {})
                 self._check()
-                if name in HANDS_ON:
-                    self._respect_game(args or {})
+                if self._acting:
+                    self._respect_game()
                 result = {"ok": True, "result": fn(**(args or {}))}
             except Stopped:
                 result = {"ok": False, "result": "The user pressed stop. Do nothing more."}
@@ -186,6 +210,8 @@ class Hands:
                 result = {"ok": False, "result": f"NOT done: wrong arguments for {name}."}
             finally:
                 self.busy = False
+                if self._acting:
+                    self._acting, self._acted = False, time.monotonic()
                 self.face.pass_through(False)
             log_action(name, args or {}, str(result["result"])[:300])
             if not self.stop.is_set():
@@ -195,18 +221,24 @@ class Hands:
     def _check(self) -> None:
         if self.stop.is_set():
             raise Stopped
+        if self._acting and self._taken:
+            raise Refused(TAKEN)
 
     def _sleep(self, seconds: float) -> None:
         if self.stop.wait(seconds):
             raise Stopped
+        self._check()
 
-    def _respect_game(self, args: dict) -> None:
-        """Never pull the user out of a full-screen game or video unless they said yes to that."""
+    @staticmethod
+    def _media(args: dict) -> bool:
+        """Volume and music keys don't take focus, so they are fine at any time."""
         try:
-            if set(win.parse_keys(str(args.get("keys", "")))) <= win.MEDIA:
-                return  # volume and music keys don't take focus
+            return bool(args.get("keys")) and set(win.parse_keys(str(args["keys"]))) <= win.MEDIA
         except ValueError:
-            pass
+            return False
+
+    def _respect_game(self) -> None:
+        """Never pull the user out of a full-screen game or video unless they said yes to that."""
         if not win.fullscreen(self.window):
             return
         waited = time.monotonic() + 1.2  # their yes may still be on its way from the microphone
@@ -257,6 +289,7 @@ class Hands:
         self.asking = False
         self.face.ask_done()
         self.face.pass_through(True)
+        self._calm_until = time.monotonic() + 1.5
         self._check()
         yes = self._answer
         self._user_moved = 0.0  # they had to move the mouse to answer
